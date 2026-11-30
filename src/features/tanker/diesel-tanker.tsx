@@ -89,8 +89,8 @@ interface MovementRow {
 export function DieselTanker() {
   const can = useCan()
   const [role] = useRole()
-  const { ds, idx, isLoading } = useDieselIndex()
-  const period = usePeriod(idx)
+  const { ds, idx, isLoading } = useDieselIndex("tankers") // the tanker fills: its stock, ledger and movements
+  const period = usePeriod()
   const tankers = useTankers()
   const loads = useTankerLoads()
   const external = useTankerDispenses()
@@ -642,7 +642,7 @@ const firstActive = (tankers: Tanker[], preferred: string | null) => preferred ?
 
 /** Add / edit a tanker — no code or schema change needed for a new one. */
 function TankerDialog({ tanker, onOpenChange }: { tanker?: Tanker; onOpenChange: (o: boolean) => void }) {
-  const { ds } = useDieselIndex()
+  const { ds } = useDieselIndex("none") // vehicles and stations only
   const save = useSaveTanker()
   const [f, setF] = useState({
     name: tanker?.name ?? "",
@@ -690,7 +690,7 @@ function TankerDialog({ tanker, onOpenChange }: { tanker?: Tanker; onOpenChange:
 }
 
 function LoadDialog({ load, tankers, defaultTanker, onOpenChange }: { load?: TankerLoad; tankers: Tanker[]; defaultTanker: string | null; onOpenChange: (o: boolean) => void }) {
-  const { ds } = useDieselIndex()
+  const { ds } = useDieselIndex("none") // vehicles and stations only
   const save = useSaveTankerLoad()
   const createPump = useCreateFuelStation()
   const today = todayISO()

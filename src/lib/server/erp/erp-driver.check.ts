@@ -70,11 +70,11 @@ async function main() {
     await db.exec(`set session_replication_role = replica; update fuel.fuel_stations set updated_at = '2026-11-03 09:24:48.820027+00' where id = '${station.id}'; set session_replication_role = origin;`)
     const seenMicro = (await as(EMP, () => api.fuelStations.list(), false)).find((s) => s.id === station.id)!
     assert.match(seenMicro.updatedAt, /\.820027/, "the version keeps the database's microseconds")
-    seen.updatedAt = seenMicro.updatedAt
-    await as(DEV, () => api.fuelStations.update(station.id, { name: "Raghuveer Fuel Station", location: "Krishnagiri Rd", creditDays: 21 }), true, { [station.id]: seen.updatedAt })
+    const version = seenMicro.updatedAt // the version the screen shows now
+    await as(DEV, () => api.fuelStations.update(station.id, { name: "Raghuveer Fuel Station", location: "Krishnagiri Rd", creditDays: 21 }), true, { [station.id]: version })
     const edited = (await as(EMP, () => api.fuelStations.list(), false)).find((s) => s.id === station.id)!
     assert.deepEqual([edited.location, edited.creditDays], ["Krishnagiri Rd", 21], "an edit with the current version is saved")
-    await assert.rejects(as(DEV, () => api.fuelStations.update(station.id, { name: "X", location: "", creditDays: 1 }), true, { [station.id]: seen.updatedAt }), (e: unknown) => e instanceof ConflictError, "a stale version is refused")
+    await assert.rejects(as(DEV, () => api.fuelStations.update(station.id, { name: "X", location: "", creditDays: 1 }), true, { [station.id]: version }), (e: unknown) => e instanceof ConflictError, "a stale version is refused")
 
     /* -------------------------------------------------------------- 3. dates keep their day (no Date / time-zone round trip) */
     const vehicle = await as(DEV, () =>

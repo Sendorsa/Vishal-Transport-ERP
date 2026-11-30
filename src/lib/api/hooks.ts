@@ -5,20 +5,23 @@
  * Query keys are per collection so the future API swap keeps cache semantics.
  */
 import { useMemo } from "react"
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
+import { keepPreviousData, useMutation, useQueries, useQuery, useQueryClient, type UseQueryResult } from "@tanstack/react-query"
 import { toast } from "sonner"
 import { api } from "./client"
 import { PossibleDuplicateError } from "./index"
 import { withVersions } from "@/lib/versions"
-import { useCan, useCompanyScope, useRole } from "@/lib/app-state"
+import { useCan, useCompanyScope, useRole, useToday } from "@/lib/app-state"
 import { canEditMonth, monthLockInfo } from "@/domain/month-lock"
 import { canSetMonthLock } from "@/lib/permissions"
 import { todayISO } from "@/lib/format"
 import { scopeDataset, type Dataset } from "@/domain/analytics"
 import { withRuns } from "@/domain/adblue"
 import type { InvoiceDraftInput } from "@/domain/invoicing"
+import type { PeriodPreset } from "@/domain/periods"
+import type { AuditSqlFilter } from "@/lib/server/erp/tables"
 import type { ExpenseInput } from "@/domain/expenses"
-import type { CollectionKey, CompanyCode, Customer, Driver, EntityStatus, ExpenseSection, NewEntity, Payment, Settings, Vehicle } from "@/lib/types"
+import type { CollectionKey, CompanyCode, CompanyScope, Customer, DieselEntry, Driver, EntityStatus, ExpenseSection, NewEntity, Payment, Settings, Vehicle } from "@/lib/types"
+import { enteredOrder, type DieselSummaryRow } from "@/domain/diesel"
 import type { AdBlueInput, AdBluePaymentInput, AdBluePurchaseInput, AdBlueVendorInput, IndustrialSupplyInput, TyreInvoiceInput, TyreMasterInput, TyrePaymentInput, TankerAdjustmentInput, TankerInput, TankerLoadInput, TankerTransferInput, TripInput } from "@/lib/api"
 
 export const queryKeys = {
@@ -51,6 +54,8 @@ export const queryKeys = {
   payments: ["payments"] as const,
   settings: ["settings"] as const,
   audit: ["audit"] as const,
+  /** Dashboard and Reports figures (server-side): they read nearly every module, so every change refreshes them. */
+  reports: ["reports"] as const,
 }
 
 /**
@@ -72,9 +77,11 @@ const MODULE_KEYS: Record<string, (keyof typeof queryKeys)[]> = {
   "Month Lock": ["month_locks"],
   Tyre: ["tyre_invoices", "tyre_masters", "tyre_payments"],
   Expense: ["expenses", "brokers", "expense_month_locks", "expense_import_batches"],
+  // A data reset (DATA_RESET, e.g. the Production go-live reset script) can change every collection.
+  System: Object.keys(queryKeys) as (keyof typeof queryKeys)[],
 }
 export function keysForModules(modules: string[]) {
-  return [...new Set([...modules.flatMap((m) => MODULE_KEYS[m] ?? []), "audit" as const])]
+  return [...new Set([...modules.flatMap((m) => MODULE_KEYS[m] ?? []), "audit" as const, "reports" as const])]
 }
 
 /* ------------------------------------------------------------------ Reads */
@@ -102,7 +109,65 @@ export const useTankers = () => useQuery({ queryKey: queryKeys.tankers, queryFn:
 export const useTankerTransfers = () => useQuery({ queryKey: queryKeys.tanker_transfers, queryFn: () => api.tankerTransfers.list() })
 export const useTankerAdjustments = () => useQuery({ queryKey: queryKeys.tanker_adjustments, queryFn: () => api.tankerAdjustments.list() })
 export const useMonthLocks = () => useQuery({ queryKey: queryKeys.month_locks, queryFn: () => api.monthLocks.list() })
-export const useDieselEntries = () => useQuery({ queryKey: queryKeys.diesel_entries, queryFn: () => api.diesel.list() })
+export const useDieselEntries = (enabled = true) => useQuery({ queryKey: queryKeys.diesel_entries, queryFn: () => api.diesel.list(), enabled })
+
+/*
+ * Diesel by slice (30 Nov 2026): a month, one vehicle, or the tanker fills — each its own cache entry under
+ * "diesel_entries", so every Diesel save and the change feed (Diesel, Diesel Tanker, Vehicles) invalidate them all, and
+ * only the ones on screen are fetched again. A month once loaded is reused by every page that needs it.
+ */
+/** Months with fills and each customer's latest change (the month lists, the landing cards' "updated"). */
+export const useDieselSummary = (enabled = true) => useQuery({ queryKey: [...queryKeys.diesel_entries, "summary"], queryFn: () => api.diesel.summary(), enabled })
+/** One vehicle's fills, all months (vehicle pages, the entry dialog's odometer order, the tyre form's reading). */
+export const useDieselVehicle = (vehicleId: string | null | undefined) =>
+  useQuery({ queryKey: [...queryKeys.diesel_entries, "vehicle", vehicleId], queryFn: () => api.diesel.listVehicle(vehicleId!), enabled: !!vehicleId })
+/** Every tanker fill (tanker stock, the Diesel Tankers page). */
+export const useTankerFills = (enabled = true) => useQuery({ queryKey: [...queryKeys.diesel_entries, "tankers"], queryFn: () => api.diesel.listTankerFills(), enabled })
+/** Fills summed per station, company and month — the station ledger (Fuel Stations, payables) without every fill. */
+export const useStationMonths = (enabled = true) => useQuery({ queryKey: [...queryKeys.diesel_entries, "stationMonths"], queryFn: () => api.diesel.stationMonths(), enabled })
+/** Dashboard figures, worked out on the server for the period and company (only the figures are sent). */
+// Keyed by today's date (India): "This month", "FY to date"… end today, so a new day is a new query (useToday re-renders at midnight).
+export function useDashboardFigures(preset: PeriodPreset, scope: CompanyScope) {
+  const today = useToday()
+  return useQuery({ queryKey: [...queryKeys.reports, "dashboard", preset, scope, today], queryFn: () => api.reports.dashboard(preset, scope), placeholderData: keepPreviousData })
+}
+/** Reports figures, worked out on the server for the period and company. */
+export function useReportFigures(preset: PeriodPreset, scope: CompanyScope, enabled = true) {
+  const today = useToday()
+  return useQuery({ queryKey: [...queryKeys.reports, "figures", preset, scope, today], queryFn: () => api.reports.figures(preset, scope), placeholderData: keepPreviousData, enabled })
+}
+/** Each pump's latest rate (the entry dialog's suggestion). */
+export const useDieselLastRates = () => useQuery({ queryKey: [...queryKeys.diesel_entries, "rates"], queryFn: () => api.diesel.lastRates() })
+
+/**
+ * Which fills a screen loads: every fill ("all": ledgers, reports), none, the tanker fills, some months, or one vehicle's.
+ * A month list also loads the summary, so the Diesel index still knows every month and each customer's latest change.
+ */
+export type DieselScope = "all" | "none" | "tankers" | { months: string[] } | { vehicleId: string }
+const NO_FILLS: DieselEntry[] = []
+// Months merged back into the full list's order, so every figure and list comes out exactly as from all fills.
+const combineMonths = (rs: UseQueryResult<DieselEntry[]>[]) => ({ data: rs.every((r) => r.data) ? rs.flatMap((r) => r.data!).sort(enteredOrder) : undefined, isLoading: rs.some((r) => r.isLoading), error: rs.find((r) => r.error)?.error })
+
+export function useDieselScope(scope: DieselScope): { diesel: DieselEntry[] | undefined; summary: DieselSummaryRow[] | undefined; isLoading: boolean; error: unknown } {
+  const months = typeof scope === "object" && "months" in scope ? [...new Set(scope.months)].sort() : []
+  const vehicleId = typeof scope === "object" && "vehicleId" in scope ? scope.vehicleId : null
+  const all = useDieselEntries(scope === "all")
+  const summary = useDieselSummary(months.length > 0)
+  // Months the summary shows without a fill are empty: not asked for (the summary refreshes with every Diesel change).
+  const withFills = summary.data ? new Set(summary.data.map((r) => r.month)) : null
+  const fetched = withFills ? months.filter((m) => withFills.has(m)) : []
+  const byMonth = useQueries({ queries: fetched.map((m) => ({ queryKey: [...queryKeys.diesel_entries, "month", m], queryFn: () => api.diesel.listMonth(m) })), combine: combineMonths })
+  const vehicle = useDieselVehicle(vehicleId)
+  const tankers = useTankerFills(scope === "tankers")
+  const picked = scope === "all" ? all : scope === "tankers" ? tankers : vehicleId ? vehicle : months.length ? byMonth : null
+  const fills = picked ? picked.data : NO_FILLS
+  return {
+    diesel: months.length && !summary.data ? undefined : fills, // a month list is ready with its summary
+    summary: months.length ? summary.data : undefined,
+    isLoading: !!picked?.isLoading || (months.length > 0 && summary.isLoading),
+    error: picked?.error ?? (months.length ? summary.error : null),
+  }
+}
 export const useInvoices = () => useQuery({ queryKey: queryKeys.invoices, queryFn: () => api.invoices.list() })
 export const usePayments = () => useQuery({ queryKey: queryKeys.payments, queryFn: () => api.payments.list() })
 export const useSettings = () => useQuery({ queryKey: queryKeys.settings, queryFn: () => api.settings.get() })
@@ -110,7 +175,23 @@ export const useSettings = () => useQuery({ queryKey: queryKeys.settings, queryF
 /* ------------------------------------------------------------------ Audit trail (read-only) */
 
 /** Central Audit Log — the API refuses every role but the Owner. */
-export const useAuditLog = (enabled = true) => useQuery({ queryKey: [...queryKeys.audit, "log"], queryFn: () => api.audit.list(), enabled })
+export const AUDIT_PAGE_SIZE = 50
+/**
+ * Audit Log pages are fetched one at a time (50 rows) and kept: going back to a visited page shows it without a request.
+ * Every write and the shared-database change feed invalidate the "audit" key (a new event shifts every page by one), so
+ * a page is fetched again only when it is on screen or visited again — never all pages at once. The default 5-minute
+ * staleTime (providers.tsx) also picks up what the feed can't report (another session's review adds no audit event).
+ */
+const AUDIT_CACHE = { gcTime: 30 * 60_000 }
+export const useAuditPage = (filter: AuditSqlFilter, page: number, enabled = true) =>
+  useQuery({ queryKey: [...queryKeys.audit, "page", filter, page], queryFn: () => api.audit.page({ ...filter, offset: page * AUDIT_PAGE_SIZE, limit: AUDIT_PAGE_SIZE }), enabled, placeholderData: keepPreviousData, ...AUDIT_CACHE })
+/** The Audit Log's user and module filter lists. */
+export const useAuditOptions = (enabled = true) => useQuery({ queryKey: [...queryKeys.audit, "options"], queryFn: () => api.audit.options(), enabled, ...AUDIT_CACHE })
+/** One vehicle's deletions still to review since the last reset (vehicle page's red count) — a filtered page, not the log. */
+export function useVehicleDeletionsToReview(vehicleId: string, enabled: boolean) {
+  const filter: AuditSqlFilter = { needsReview: true, vehicleId, sinceReset: true } // no placeholder: never another vehicle's rows
+  return useQuery({ queryKey: [...queryKeys.audit, "page", filter, 0], queryFn: () => api.audit.page({ ...filter, offset: 0, limit: AUDIT_PAGE_SIZE }), enabled, ...AUDIT_CACHE })
+}
 /** Ids of edited records, for the "Edited" badge. */
 export const useEditedIds = () => useQuery({ queryKey: [...queryKeys.audit, "edited"], queryFn: () => api.audit.editedIds(), select: (ids) => new Set(ids) })
 /** Unreviewed deletion events — the Owner's Audit Log badge. Only fetched for the Owner (the API refuses others). */
@@ -147,20 +228,27 @@ export const useRecordHistory = (recordId: string, enabled: boolean) => useQuery
  * Everything, scoped to the selected company. Analytics screens use this; when the
  * backend exists these become dedicated report endpoints.
  */
-export function useDataset(opts?: { allCompanies?: boolean }): { data: Dataset | undefined; isLoading: boolean; error: unknown } {
+/**
+ * `diesel`: which fills to load (DieselScope); `stationMonths`: also the station ledger's monthly sums, so payables and
+ * ledgers stay whole when `diesel` is only some months.
+ */
+export function useDataset(opts?: { allCompanies?: boolean; diesel?: DieselScope; stationMonths?: boolean }): { data: Dataset | undefined; isLoading: boolean; error: unknown } {
   const [selectedScope] = useCompanyScope()
   // Diesel is organised by customer, never by internal legal entity.
   const scope = opts?.allCompanies ? "GROUP" : selectedScope
-  const qs = [useSettings(), useCustomers(), useVehicles(), useDrivers(), useTrips(), useDieselEntries(), useInvoices(), usePayments(), useVehicleAssignments(), useFuelStations(), useTankerLoads(), useTankers()] as const
-  const [s, c, v, d, t, de, i, p, va, fs, tl, tk] = qs
+  const qs = [useSettings(), useCustomers(), useVehicles(), useDrivers(), useTrips(), useInvoices(), usePayments(), useVehicleAssignments(), useFuelStations(), useTankerLoads(), useTankers()] as const
+  const [s, c, v, d, t, i, p, va, fs, tl, tk] = qs
+  const de = useDieselScope(opts?.diesel ?? "all")
+  const sm = useStationMonths(!!opts?.stationMonths)
+  const wantSm = !!opts?.stationMonths
   const data = useMemo(() => {
-    if (!s.data || !c.data || !v.data || !d.data || !t.data || !de.data || !i.data || !p.data || !va.data || !fs.data || !tl.data || !tk.data) return undefined
+    if (!s.data || !c.data || !v.data || !d.data || !t.data || !de.diesel || !i.data || !p.data || !va.data || !fs.data || !tl.data || !tk.data || (wantSm && !sm.data)) return undefined
     return scopeDataset(
-      { settings: s.data, customers: c.data, vehicles: v.data, drivers: d.data, trips: t.data, diesel: de.data, invoices: i.data, payments: p.data, assignments: va.data, fuelStations: fs.data, tankerLoads: tl.data, tankers: tk.data },
+      { settings: s.data, customers: c.data, vehicles: v.data, drivers: d.data, trips: t.data, diesel: de.diesel, dieselSummary: de.summary, ...(wantSm ? { stationMonths: sm.data } : {}), invoices: i.data, payments: p.data, assignments: va.data, fuelStations: fs.data, tankerLoads: tl.data, tankers: tk.data },
       scope
     )
-  }, [s.data, c.data, v.data, d.data, t.data, de.data, i.data, p.data, va.data, fs.data, tl.data, tk.data, scope])
-  return { data, isLoading: qs.some((q) => q.isLoading), error: qs.find((q) => q.error)?.error }
+  }, [s.data, c.data, v.data, d.data, t.data, de.diesel, de.summary, wantSm, sm.data, i.data, p.data, va.data, fs.data, tl.data, tk.data, scope])
+  return { data, isLoading: qs.some((q) => q.isLoading) || de.isLoading || sm.isLoading, error: qs.find((q) => q.error)?.error ?? de.error ?? sm.error }
 }
 
 /* ------------------------------------------------------------------ Writes */
@@ -169,7 +257,7 @@ export function useDataset(opts?: { allCompanies?: boolean }): { data: Dataset |
 function useInvalidate() {
   const qc = useQueryClient()
   return (...keys: (CollectionKey | "settings")[]) =>
-    Promise.all([...keys, "audit" as const].map((k) => qc.invalidateQueries({ queryKey: queryKeys[k] })))
+    Promise.all([...keys, "audit" as const, "reports" as const].map((k) => qc.invalidateQueries({ queryKey: queryKeys[k] })))
 }
 
 const onError = (e: unknown) => toast.error(e instanceof Error ? e.message : "Something went wrong")

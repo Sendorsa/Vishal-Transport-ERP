@@ -4,6 +4,6 @@
  * browser guard against accidental changes, not server-side enforcement).
  */
 // importPlan / rollbackPlan: the Expense import's dry runs (Phase 2B) — reads, so the shared database never persists them.
-const READS = new Set(["list", "get", "history", "editedIds", "unreviewedDeletions", "checkRestore", "exportBackup", "importPlan", "rollbackPlan"])
+const READS = new Set(["list", "get", "page", "options", "listMonth", "listVehicle", "listTankerFills", "summary", "lastRates", "stationMonths", "dashboard", "figures", "history", "editedIds", "unreviewedDeletions", "checkRestore", "exportBackup", "importPlan", "rollbackPlan"])
 
 export const isReadMethod = (ns: string, method: string) => READS.has(method) || (ns === "settings" && method === "get")

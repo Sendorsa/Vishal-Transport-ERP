@@ -29,8 +29,9 @@ import type {
 } from "@/lib/types"
 import { monthKey, round2 } from "@/lib/format"
 import { inRange, type DateRange } from "./periods"
-import { ledgerFor, openingOf, stationLedger } from "./station-ledger"
+import { ledgerFor, monthlyPurchases, openingOf, stationLedger, type StationMonthRow } from "./station-ledger"
 import { loadsAsStationPurchases } from "./tanker"
+import type { DieselSummaryRow } from "./diesel"
 
 export interface Dataset {
   settings: Settings
@@ -39,6 +40,16 @@ export interface Dataset {
   drivers: Driver[]
   trips: Trip[]
   diesel: DieselEntry[]
+  /**
+   * Set when `diesel` holds only some months (or one vehicle, or the tanker fills) — the Diesel pages on the shared
+   * database: every month with fills and each customer's latest change, from all of them (buildDieselIndex).
+   */
+  dieselSummary?: DieselSummaryRow[]
+  /**
+   * Set when `diesel` isn't every fill: the fills summed per station, company and month — what the station ledger
+   * (payables) reads of them (`monthlyPurchases`).
+   */
+  stationMonths?: StationMonthRow[]
   invoices: Invoice[]
   payments: Payment[]
   /** Vehicle → customer assignment periods (src/domain/assignments.ts). */
@@ -61,6 +72,7 @@ export function scopeDataset(ds: Dataset, scope: CompanyScope): Dataset {
     drivers: ds.drivers, // the central master: looked up by id, never scoped by a stored company (owner, 27 Nov 2026)
     trips: f(ds.trips),
     diesel: f(ds.diesel),
+    ...(ds.stationMonths ? { stationMonths: f(ds.stationMonths) } : {}),
     invoices: f(ds.invoices),
     payments: f(ds.payments),
     assignments: ds.assignments,
@@ -141,7 +153,8 @@ export function receivablesTotal(views: InvoiceView[]) {
 /** Per station, all time — from the fuel station ledger (src/domain/station-ledger.ts), so every screen agrees. */
 export function vendorPayables(ds: Dataset) {
   // Pump fills + tanker loads (bought at a pump on credit). AdBlue is inventory; the tanker is cargo, not a pump.
-  const purchases = [...ds.diesel, ...loadsAsStationPurchases(ds.tankerLoads ?? [], ds.tankers)]
+  // Only some fills loaded: their monthly sums per station (the same ledger).
+  const purchases = [...(ds.stationMonths ? monthlyPurchases(ds.stationMonths) : ds.diesel), ...loadsAsStationPurchases(ds.tankerLoads ?? [], ds.tankers)]
   return ds.fuelStations
     .filter((v) => !v.isTanker)
     .map((v) => {

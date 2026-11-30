@@ -54,3 +54,6 @@ export function monthKeysInRange(range: DateRange, max = 12, earliest?: string):
   }
   return keys.slice(-max)
 }
+
+/** Every month a range touches, oldest first (which months of fills a page needs to load). */
+export const monthsCovering = (range: DateRange): string[] => monthKeysInRange(range, Number.MAX_SAFE_INTEGER)

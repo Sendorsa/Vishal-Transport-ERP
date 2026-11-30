@@ -259,6 +259,18 @@ export function appendAuditEvent(event: AuditEvent) {
   cacheOf().set(AUDIT_KEY, next)
 }
 
+/**
+ * Server only (shared database): one targeted read — e.g. one page of the audit trail — answered by a single SQL query
+ * (server/erp/tables.ts `targetedRead`) instead of loading a whole collection. Same NeedData protocol as a collection:
+ * the engine runs the query, caches the result under this key and runs the method again.
+ */
+export const TARGETED_KEY = `${STORAGE_PREFIX}read:`
+export function readTargeted<T>(name: string, params: unknown): T {
+  const key = `${TARGETED_KEY}${JSON.stringify([name, params ?? null])}`
+  if (cacheOf().has(key)) return cacheOf().get(key) as T
+  throw new NeedData(key)
+}
+
 export function readCollection<K extends CollectionKey>(key: K): CollectionMap[K][] {
   if (!isBrowser()) return []
   const full = STORAGE_PREFIX + STORAGE_NAME[key]

@@ -21,8 +21,13 @@ function makeQueryClient() {
     queryCache: new QueryCache({ onError: (e) => void (isSharedBackend && toast.error(e instanceof Error ? e.message : "Couldn't load data from the server.", { id: e instanceof Error ? e.message : "load-error" })) }),
     defaultOptions: {
       queries: {
-        staleTime: isSharedBackend ? 15_000 : 60_000,
-        // Shared database: coming back to the tab shows what other people saved meanwhile.
+        // Shared database: loaded data stays fresh for 5 minutes, because the change feed (SharedSync, every 20 s and
+        // at once when the tab becomes visible) invalidates whatever another session — or this one — changed. Saves
+        // here also invalidate their own keys at once. The 5 minutes only bound what the feed can't report (another
+        // session's deletion review; a Dev changing this account's customer access).
+        staleTime: isSharedBackend ? 5 * 60_000 : 60_000,
+        // Coming back to the tab refetches only data older than staleTime; anything changed meanwhile is already
+        // invalidated by the feed's visibility poll.
         refetchOnWindowFocus: isSharedBackend,
         retry: 1,
       },

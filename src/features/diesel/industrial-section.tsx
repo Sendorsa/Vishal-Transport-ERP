@@ -14,13 +14,13 @@ import { DeleteDialog, RowActions, monthLockedReason } from "@/components/shared
 import { SimpleSelect } from "@/components/shared/simple-select"
 import { StatsCard } from "@/components/shared/stats-card"
 import { deletionReasonError } from "@/domain/audit"
-import { monthLabel, type buildDieselIndex } from "@/domain/diesel"
+import { monthLabel } from "@/domain/diesel"
 import { INDUSTRIAL_PURPOSES, OTHER_PURPOSE, allocationProblem, industrialAmount, industrialTotals } from "@/domain/industrial"
 import { availabilityMessage, fitsTanker, isStockPool, tankerAvailability, tankerLabel } from "@/domain/tanker"
 import { canEditMonth } from "@/domain/month-lock"
 import { inEntryOrder } from "@/domain/payment-order"
 import { statusOn } from "@/domain/status-history"
-import { useDeleteIndustrialSupply, useDieselEntries, useIndustrialSupplies, useMonthLocks, useSaveIndustrialSupply, useTankerAdjustments, useTankerDispenses, useTankerLoads, useTankerTransfers, useTankers } from "@/lib/api/hooks"
+import { useDeleteIndustrialSupply, useIndustrialSupplies, useTankerFills, useMonthLocks, useSaveIndustrialSupply, useTankerAdjustments, useTankerDispenses, useTankerLoads, useTankerTransfers, useTankers } from "@/lib/api/hooks"
 import { useCan, useRole } from "@/lib/app-state"
 import { formatDate, formatINR, formatNumber, todayISO } from "@/lib/format"
 import type { Customer, IndustrialSupply } from "@/lib/types"
@@ -35,7 +35,7 @@ const ratePerL = (n: number) => `${formatINR(n)} / L`
  * figure, stock, station or payment reads it. The cards are the selected period's supplies; search and the date range
  * narrow the register only (its footer totals the rows shown).
  */
-export function IndustrialSection({ customer, idx }: { customer: Customer; idx: ReturnType<typeof buildDieselIndex> | null }) {
+export function IndustrialSection({ customer }: { customer: Customer }) {
   const can = useCan()
   const [role] = useRole()
   const supplies = useIndustrialSupplies()
@@ -44,7 +44,7 @@ export function IndustrialSection({ customer, idx }: { customer: Customer; idx: 
   const sources = (x: IndustrialSupply) => x.allocations.map((a) => `${tankerName(a.tankerId)} ${formatNumber(a.litres, 3)} L`).join(" + ")
   const locks = useMonthLocks()
   const del = useDeleteIndustrialSupply()
-  const period = usePeriod(idx)
+  const period = usePeriod()
   const [q, setQ] = useState("")
   const [from, setFrom] = useState("")
   const [to, setTo] = useState("")
@@ -177,7 +177,7 @@ function IndustrialSupplyDialog({ customer, supply, onClose }: { customer: Custo
   // The tankers' stock, as every other tanker draw sees it (domain/tanker.ts): the API checks the same on save.
   const tankers = useTankers()
   const loads = useTankerLoads()
-  const fills = useDieselEntries()
+  const fills = useTankerFills() // tanker stock reads tanker fills only
   const external = useTankerDispenses()
   const transfers = useTankerTransfers()
   const adjustments = useTankerAdjustments()

@@ -18,7 +18,7 @@ import { useDataset } from "@/lib/api/hooks"
 import { useCan } from "@/lib/app-state"
 import { endOfMonthISO, formatINR, formatDate, formatNumber, monthKey, todayISO } from "@/lib/format"
 import type { DieselEntry } from "@/lib/types"
-import { FillPaymentBadge, MonthSelect, dieselHref, useDieselIndex, useDieselMonth, useDieselMonthOptions } from "./parts"
+import { FillPaymentBadge, MonthSelect, dieselHref, useDieselMonth, useDieselMonthOptions } from "./parts"
 
 /**
  * Secondary page for accountants: every fill in the selected month and what is owed to each
@@ -27,10 +27,10 @@ import { FillPaymentBadge, MonthSelect, dieselHref, useDieselIndex, useDieselMon
 export function DieselView() {
   const can = useCan()
   const finance = can("finance", "view")
-  const { data: ds, isLoading } = useDataset({ allCompanies: true })
-  const { idx } = useDieselIndex()
-  const months = useDieselMonthOptions(idx)
+  const months = useDieselMonthOptions()
   const [month, setMonth] = useDieselMonth(months)
+  // The month's fills, and the station ledger's monthly sums for what is owed (payables: all history).
+  const { data: ds, isLoading } = useDataset({ allCompanies: true, diesel: { months: [month] }, stationMonths: true })
   const [q, setQ] = useState("")
   const [vendor, setVendor] = useState(ALL)
   const [mode, setMode] = useState(ALL)

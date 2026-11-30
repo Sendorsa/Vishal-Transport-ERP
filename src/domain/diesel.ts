@@ -79,8 +79,12 @@ export function customerSlug(c: Pick<Customer, "code">) {
   return c.code.toLowerCase()
 }
 
-/** fill id → the odometer of the same vehicle's previous fill (any customer), or its go-live opening odometer; null for its first. */
-export function previousOdometers(diesel: DieselEntry[], vehicles: Vehicle[]): Map<string, number | null> {
+/**
+ * fill id → the odometer of the same vehicle's previous fill (any customer), or its go-live opening odometer; null for its first.
+ * `start`: for a month's fills only (shared database), each vehicle's reading before the month — its last earlier fill with
+ * an odometer, else its opening odometer when that applies (server/erp/tables.ts `dieselStart`) — instead of the opening.
+ */
+export function previousOdometers(diesel: DieselEntry[], vehicles: Vehicle[], start?: ReadonlyMap<string, number | null>): Map<string, number | null> {
   const prevOdometer = new Map<string, number | null>()
   const byVehicle = new Map<string, DieselEntry[]>()
   const opening = new Map(vehicles.filter((v) => v.openingOdometerKm != null && v.openingOdometerDate).map((v) => [v.id, v]))
@@ -88,13 +92,38 @@ export function previousOdometers(diesel: DieselEntry[], vehicles: Vehicle[]): M
   for (const [vehicleId, list] of byVehicle) {
     list.sort(fillOrder)
     const o = opening.get(vehicleId)
-    let last: number | null = o && !list.some((e) => e.date < o.openingOdometerDate!) ? o.openingOdometerKm! : null
+    let last: number | null = start ? (start.get(vehicleId) ?? null) : o && !list.some((e) => e.date < o.openingOdometerDate!) ? o.openingOdometerKm! : null
     for (const e of list) {
       prevOdometer.set(e.id, last)
       if (e.odometerKm !== null) last = e.odometerKm
     }
   }
   return prevOdometer
+}
+
+/** The full list's order (the database's `created_at, id`): months loaded one by one are merged back into it. */
+export const enteredOrder = (a: Pick<DieselEntry, "createdAt" | "id">, b: Pick<DieselEntry, "createdAt" | "id">) =>
+  a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0
+
+/** Fills per customer (as reported: the assignment on the fill's date) and month, with the latest change among them. */
+export interface DieselSummaryRow {
+  customerId: string | null
+  month: string
+  /** The latest `updatedAt` of those fills (the database's exact text). */
+  lastUpdated: string
+}
+
+/** The summary of a full list — what the shared database's `dieselSummary` query returns (check:erp-db compares them). */
+export function dieselSummaryOf(entries: DieselEntry[]): DieselSummaryRow[] {
+  const rows = new Map<string, DieselSummaryRow>()
+  for (const e of entries) {
+    const k = `${e.customerId}|${monthKey(e.date)}`
+    const t = e.updatedAt || e.createdAt
+    const r = rows.get(k)
+    if (!r) rows.set(k, { customerId: e.customerId, month: monthKey(e.date), lastUpdated: t })
+    else if (t > r.lastUpdated) r.lastUpdated = t
+  }
+  return [...rows.values()]
 }
 
 export function buildDieselIndex(ds: Dataset): DieselIndex {
@@ -129,10 +158,15 @@ export function buildDieselIndex(ds: Dataset): DieselIndex {
   const prevOdometer = previousOdometers(ds.diesel, ds.vehicles)
   for (const e of ds.diesel) if (e.prevOdometerKm !== undefined) prevOdometer.set(e.id, e.prevOdometerKm)
   const lastUpdated = new Map<string, string>()
-  for (const e of ds.diesel) {
-    const k = groupKey(e.customerId)
-    const t = e.updatedAt || e.createdAt
+  const seen = (customerId: string | null, t: string) => {
+    const k = groupKey(customerId)
     if (!lastUpdated.has(k) || t > lastUpdated.get(k)!) lastUpdated.set(k, t)
+  }
+  for (const e of ds.diesel) seen(e.customerId, e.updatedAt || e.createdAt)
+  // Only some months loaded: every month with fills and each customer's latest change still come from all of them.
+  for (const r of ds.dieselSummary ?? []) {
+    months.add(r.month)
+    seen(r.customerId, r.lastUpdated)
   }
   const assigned = new Map<string, string[]>()
   for (const v of ds.vehicles) {

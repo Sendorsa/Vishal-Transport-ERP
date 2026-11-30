@@ -56,7 +56,7 @@ function PaymentModalBody({
   invoiceId: presetInvoice,
   lockDirection,
 }: PaymentModalProps) {
-  const { data: ds } = useDataset()
+  const { data: ds } = useDataset({ diesel: "none", stationMonths: true }) // payables: the station ledger's monthly sums
   const [initial] = useState(() => prefill(ds, presetCustomer ?? "", presetInvoice))
   const [scope] = useCompanyScope()
   const create = useCreatePayment()

@@ -10,7 +10,10 @@ import { readdirSync, readFileSync } from "node:fs"
 import { PGlite } from "@electric-sql/pglite"
 import { btree_gist } from "@electric-sql/pglite/contrib/btree_gist"
 import type { RequestIdentity } from "@/lib/request-scope"
-import type { AdBlueEntry, AdBluePurchase, AuditEvent, Customer, DieselEntry, Driver, IndustrialSupply, TankerAdjustment, TankerTransfer, Vehicle } from "@/lib/types"
+import type { AdBlueEntry, AdBluePurchase, AuditEvent, Customer, DieselEntry, Driver, IndustrialSupply, TankerAdjustment, TankerTransfer, Vehicle, VehicleAssignment } from "@/lib/types"
+import type { DieselSummaryRow } from "@/domain/diesel"
+import type { Dataset } from "@/domain/analytics"
+import type { StationMonthRow } from "@/domain/station-ledger"
 import type { AdBlueTotals } from "@/domain/adblue-inventory"
 
 const U = { DEV: "00000000-0000-0000-0000-0000000000d1", OWNER: "00000000-0000-0000-0000-0000000000d2", EMP: "00000000-0000-0000-0000-0000000000d3", TATA: "00000000-0000-0000-0000-0000000000d4", ADB: "00000000-0000-0000-0000-0000000000d5", TATA2: "00000000-0000-0000-0000-0000000000d6" }
@@ -276,9 +279,12 @@ async function main() {
   await assert.rejects(as(EMP, () => api.diesel.create(fill(5, 121000))), /is locked/) // a month locked early: closed to the Employee
   // Lock / unlock: the Owner and Dev only (owner, 11 Nov 2026) — the Employee is refused, but still sees the state.
   await assert.rejects(as(EMP, () => api.monthLocks.set(today.slice(0, 7), "OPEN")), /Only the Owner or Dev can lock or unlock a month/, "the Employee can't unlock it")
-  await assert.rejects(as(EMP, () => api.monthLocks.set("2026-12", "LOCKED")), /Only the Owner or Dev can lock or unlock a month/, "…or lock a month")
+  // Another month than today's (was "2026-12", which became today's month on 1 Dec 2026).
+  const [ty, tm] = today.slice(0, 7).split("-").map(Number)
+  const otherMonth = tm === 12 ? `${ty + 1}-01` : `${ty}-${String(tm + 1).padStart(2, "0")}`
+  await assert.rejects(as(EMP, () => api.monthLocks.set(otherMonth, "LOCKED")), /Only the Owner or Dev can lock or unlock a month/, "…or lock a month")
   assert.equal((await read(EMP, () => api.monthLocks.list())).find((l) => l.month === today.slice(0, 7))?.state, "LOCKED", "…and it stays locked, visible to the Employee")
-  assert.ok(!(await read(EMP, () => api.monthLocks.list())).some((l) => l.month === "2026-12"), "nothing was saved")
+  assert.ok(!(await read(EMP, () => api.monthLocks.list())).some((l) => l.month === otherMonth), "nothing was saved")
   assert.equal((await as(OWNER, () => api.monthLocks.set(today.slice(0, 7), "OPEN"))).changedBy, "OWNER", "the Owner unlocks it, recorded as itself")
   assert.equal((await as(OWNER, () => api.monthLocks.set(today.slice(0, 7), "LOCKED"))).changedBy, "OWNER", "…and locks it")
   assert.equal((await as(DEV, () => api.monthLocks.set(today.slice(0, 7), "OPEN"))).changedBy, "DEV", "Dev unlocks it again")
@@ -305,6 +311,49 @@ async function main() {
   // The Employee reads the whole log, like the Owner (owner, 5 Nov 2026) — RLS gives both the same events.
   assert.deepEqual((await read(EMP, () => api.audit.list())).map((e) => e.id), (await read(OWNER, () => api.audit.list())).map((e) => e.id), "Employee and Owner read the same audit log")
 
+  /* ---------------------------------------------------------------- 10a. Audit Log pages (SQL) = the full trail filtered in TypeScript */
+  {
+    const { matchesAudit, actorLabel, istDate } = await import("@/domain/audit")
+    const full = await read(DEV, () => api.audit.list()) // the reference: the whole trail, newest first
+    const toReview = (e: (typeof full)[number]) => e.action === "DELETED" && !e.review && !e.restoredBy
+    const someDay = istDate(full[Math.floor(full.length / 2)].at)
+    const editedField = full.find((e) => e.changes.length)!.changes[0].field
+    // A field with no label of its own: searched by its spaced-out name ("odometerKm" → "odometer km").
+    const { FIELD_LABEL, fieldLabel } = await import("@/domain/audit")
+    const unlabelled = full.flatMap((e) => e.changes.map((c) => c.field)).find((x) => !FIELD_LABEL[x] && /[a-z][A-Z]/.test(x))
+    const filters: Record<string, unknown>[] = [
+      {}, { module: "Diesel" }, { action: "DELETED" }, { role: "EMPLOYEE" }, { role: "SYSTEM" }, { user: actorLabel(full[0].actor) }, { from: someDay }, { to: someDay }, { from: someDay, to: someDay },
+      { q: "diesel" }, { q: "  ENTERED " }, { q: editedField.slice(0, 4) }, { q: "Owner Person" }, { q: "100%_" }, { recordId: full[0].recordId.slice(-5).toUpperCase() }, { needsReview: true }, { needsReview: true, module: "Fuel Stations" },
+      ...(unlabelled ? [{ q: fieldLabel(unlabelled).slice(1) }] : []),
+    ]
+    assert.ok(unlabelled, "the trail has a field searched by its spaced-out name")
+    for (const f of filters) {
+      const want = full.filter((e) => matchesAudit(e, f) && (!f.needsReview || toReview(e)))
+      const got: typeof full = []
+      for (let offset = 0; ; offset += 7) {
+        const p = await read(DEV, () => api.audit.page({ ...f, offset, limit: 7 }))
+        assert.equal(p.total, want.length, `total for ${JSON.stringify(f)}`)
+        assert.deepEqual(new Set(p.toReview), new Set(want.filter(toReview).map((e) => e.id)), `to review for ${JSON.stringify(f)}`)
+        got.push(...p.rows)
+        if (p.rows.length < 7) break
+      }
+      // Same events, same order (ties at one instant may differ: the page breaks them by id), same decorations.
+      const key = (e: (typeof full)[number]) => `${e.at}|${e.id}`
+      assert.deepEqual(got.map(key).sort(), want.map(key).sort(), `events for ${JSON.stringify(f)}`)
+      assert.ok(got.every((e, i) => i === 0 || got[i - 1].at >= e.at), "newest first")
+      const byId = new Map(want.map((e) => [e.id, e]))
+      for (const e of got) assert.deepEqual(e, byId.get(e.id), `row ${e.id} as list() gives it`)
+    }
+    assert.ok(filters.some((f) => full.filter((e) => matchesAudit(e, f)).length > 7), "at least one filter spans several pages")
+    const opts = await read(DEV, () => api.audit.options())
+    assert.deepEqual(opts, { users: [...new Set(full.map((e) => actorLabel(e.actor)))].sort(), modules: [...new Set(full.map((e) => e.module))].sort() })
+    assert.equal(await read(DEV, () => api.audit.unreviewedDeletions()), full.filter(toReview).length)
+    assert.equal((await read(EMP, () => api.audit.page({ limit: 1000 }))).rows.length, Math.min(100, full.length), "a page is never more than 100 rows")
+    const edited = await read(DEV, () => api.audit.editedIds())
+    assert.deepEqual(new Set(edited), new Set(full.filter((e) => e.action === "UPDATED").map((e) => e.recordId)), "Edited badge ids")
+    assert.deepEqual((await read(DEV, () => api.audit.history(f2.id))).map((e) => e.id), full.filter((e) => e.recordId === f2.id).map((e) => e.id).reverse(), "record history, oldest first")
+  }
+
   /* ---------------------------------------------------------------- 11. transfer: entries after the effective date follow the new customer */
   await as(OWNER, () => api.vehicles.transfer(bus.id, tepl.id, today, "Moved to TEPL"))
   const newer = await as(EMP, () => api.diesel.create({ ...fill(20, 121500), customerId: tepl.id }))
@@ -321,6 +370,14 @@ async function main() {
   assert.ok(empSees.modules.includes("Diesel"), "an Employee is told about new diesel entries")
   assert.ok(empSees.modules.includes("Payments"), "…and about receipts, like the Owner (5 Nov 2026)")
   assert.ok((await changesSince(transact as never, OWNER, c0.cursor)).modules.includes("Payments"))
+  // The browser keeps data for 5 minutes and relies on this feed: every module the trail records must refresh the
+  // screens it changes (Accounts changes no business query), and a data reset refreshes everything.
+  {
+    const { keysForModules, queryKeys } = await import("@/lib/api/hooks")
+    const modules = (await db.query<{ module: string }>(`select distinct module from audit.events where module <> 'Accounts'`)).rows.map((r) => r.module)
+    for (const m of modules) assert.ok(keysForModules([m]).length > 1, `the change feed refreshes ${m}'s screens`)
+    assert.deepEqual(new Set(keysForModules(["System"])), new Set(Object.keys(queryKeys)), "a data reset refreshes every screen")
+  }
 
   /* ---------------------------------------------------------------- 12a. tanker reloads: the API and the database agree, tanker by tanker */
   // Mini, on a vehicle of its own (Minda since October): load 6,000 → fill 5,500 → reload 5,000 dated today.
@@ -398,6 +455,12 @@ async function main() {
 
   /* ---------------------------------------------------------------- 12d. The AdBlue profiles: Tata Adblue (granted customers) and Adblue (owner, 11 Nov 2026) */
   {
+    // These sections' records are back-dated up to 20 days (day(n)) and written by the Employee and the profiles. Early
+    // in a month that reaches last month, which closed at midnight — so the Owner unlocks it for users, as the business
+    // does for late entries (Monthly Sheet Lock). Later in a month nothing changes (the database clock is the real one).
+    const [ty0, tm0] = today.slice(0, 7).split("-").map(Number)
+    const lateEntriesMonth = Number(today.slice(8, 10)) <= 20 ? (tm0 === 1 ? `${ty0 - 1}-12` : `${ty0}-${String(tm0 - 1).padStart(2, "0")}`) : null
+    if (lateEntriesMonth) await as(OWNER, () => api.monthLocks.set(lateEntriesMonth, "OPEN"))
     const { profileCall, PROFILE_METHODS } = await import("./profiles")
     const { isReadMethod } = await import("@/lib/api/reads")
     const { withRuns } = await import("@/domain/adblue")
@@ -695,7 +758,7 @@ async function main() {
       await assert.rejects(as(id, () => api.adblue.remove(e.id, "Profile delete")), /can't delete AdBlue records/, "…and by the API itself")
     }
     for (const e of [eLate, eEnd, oSpare, dEnd, mLate]) await as(OWNER, () => api.adblue.remove(e.id, "Check cleanup"))
-    for (const m of months) await as(DEV, () => api.monthLocks.set(m, "LOCKED"))
+    for (const m of months) if (m !== lateEntriesMonth) await as(DEV, () => api.monthLocks.set(m, "LOCKED")) // the month opened above stays open
 
     // Diesel visibility with two granted customers (owner, 12 Nov 2026). Alpha and Gamma granted, Beta not; vehicle X
     // worked for Beta, then Alpha. Every read Tata Adblue can make — what every Diesel screen, search, filter, count and
@@ -705,7 +768,9 @@ async function main() {
     const vG = await veh("TN70PG0007", gamma.id)
     const dG = await as(OWNER, () => api.diesel.create(dfill(vG.id, gamma.id, day(4), 700)))
     await grant(DEV, P.TATA, [alpha.id, gamma.id], "Tata contract: Alpha and Gamma")
-    const tReads = Object.fromEntries(await Promise.all(PROFILE_METHODS.filter((m) => isReadMethod(m.split(".")[0], m.split(".")[1])).map(async (m) => [m, await call<unknown>(TATA, m)] as const)))
+    // The Diesel month / vehicle reads with real arguments: this month, and X — which worked for Beta before Alpha.
+    const readArgs: Record<string, unknown[]> = { "diesel.listMonth": [today.slice(0, 7)], "diesel.listVehicle": [vX.id] }
+    const tReads = Object.fromEntries(await Promise.all(PROFILE_METHODS.filter((m) => isReadMethod(m.split(".")[0], m.split(".")[1])).map(async (m) => [m, await call<unknown>(TATA, m, ...(readArgs[m] ?? []))] as const)))
     assert.deepEqual((tReads["customers.list"] as Customer[]).map((c) => c.id).sort(), [alpha.id, gamma.id].sort(), "two granted customers: exactly those two")
     const tFills = tReads["diesel.list"] as DieselEntry[]
     assert.ok(tFills.some((e) => e.id === dG.id) && tFills.some((e) => e.id === dX2.id) && tFills.every((e) => e.customerId === alpha.id || e.customerId === gamma.id), "Diesel: Alpha's and Gamma's fills only")
@@ -811,8 +876,10 @@ async function main() {
     await assert.rejects(sqlAs(OWNER, `insert into fuel.industrial_supplies (customer_id, date, litres, rate, purpose) values ('${alpha.id}', '${today}', 1, 1, 'Other')`), /check constraint|violates/, "Other must be described")
     // Month lock: last month is closed to the Employee (API and RLS), open to the Owner.
     const lastMonth = new Date(Date.parse(`${today.slice(0, 7)}-01`) - 86_400_000).toISOString().slice(0, 10)
+    if (lateEntriesMonth) await as(DEV, () => api.monthLocks.set(lateEntriesMonth, "LOCKED")) // closed again for these two
     await assert.rejects(call(EMP, "industrialSupplies.create", supply(alpha.id, lastMonth, 5, 95, [{ tankerId: JIO, litres: 5 }])), /is locked/, "Employee: closed month refused")
     await assert.rejects(sqlAs(EMP, `insert into fuel.industrial_supplies (customer_id, date, litres, rate, purpose) values ('${alpha.id}', '${lastMonth}', 5, 95, 'Factory operations')`), /row-level security/, "…by RLS too")
+    if (lateEntriesMonth) await as(DEV, () => api.monthLocks.set(lateEntriesMonth, "OPEN"))
     // Delete through the API: the litres back to every tanker, once.
     await call(OWNER, "industrialSupplies.remove", iA.id, "Check cleanup")
     await call(OWNER, "industrialSupplies.remove", iA.id, "Check cleanup") // a second delete finds nothing
@@ -1438,6 +1505,241 @@ async function main() {
     // An Owner's direct delete commits with its audit event (the guard doesn't apply); the Employee's same statement doesn't.
     await sqlAs(OWNER, `delete from core.customer_route_rates where customer_id = '${epsilon.id}'; ${evAs("UPDATED", "Customers", "Customer", epsilon.id, {})}`)
     assert.deepEqual(await routeRows(), [], "the Owner deleted the route rate")
+
+    /* -------------------------------------------------------------- 12i. Diesel by month (30 Nov 2026): the same fills and figures as the full list */
+    {
+      const { previousOdometers, buildDieselIndex, dieselSummaryOf, customerCards, groupMonth, vehicleMonth, fillRow, prevMonthKey, enteredOrder } = await import("@/domain/diesel")
+      const { fuelWise, fleetExpenditure } = await import("@/domain/expenditure")
+      const { buildMaster } = await import("@/domain/fuel-master")
+      const { inPeriod } = await import("@/domain/consumables")
+      const { inQuarter } = await import("@/domain/quarters")
+      const { inFY, fyStartYear } = await import("@/domain/financial-year")
+      const { isTankerFill, valueTankers, TANKER_SOURCE_ID } = await import("@/domain/tanker")
+      const { monthKey, endOfMonthISO } = await import("@/lib/format")
+      const { keysForModules } = await import("@/lib/api/hooks")
+      const M0 = monthKey(today)
+      const M1 = prevMonthKey(M0)
+      const M2 = prevMonthKey(M1)
+
+      // Across month boundaries: vehicle M — Gamma's in M2 and M1, Alpha's (granted to Tata
+      // Adblue) from the 1st of M0; vehicle O — its go-live opening odometer in M2, first fill in M1; vehicle N — M0 only.
+      const gamma = await mkCust("PARITY")
+      const vM = await veh("TN70PM0004", gamma.id, `${M2}-01`)
+      const vO = await veh("TN70PO0005", alpha.id, `${M2}-01`)
+      const vN = await veh("TN70PN0006", gamma.id, `${M2}-01`)
+      await as(DEV, () => api.vehicles.setOpeningOdometer(vO.id, { km: 5000, date: `${M2}-10` }))
+      await as(DEV, () => api.diesel.create(dfill(vM.id, gamma.id, `${M2}-15`, 1000)))
+      await as(DEV, () => api.diesel.create(dfill(vM.id, gamma.id, endOfMonthISO(M1), 1500)))
+      await as(DEV, () => api.vehicles.transfer(vM.id, alpha.id, `${M0}-01`, "Moved to Alpha at the month start"))
+      await as(DEV, () => api.diesel.create(dfill(vM.id, alpha.id, `${M0}-01`, 1600)))
+      await as(DEV, () => api.diesel.create(dfill(vO.id, alpha.id, `${M1}-05`, 5300)))
+      await as(DEV, () => api.diesel.create(dfill(vO.id, alpha.id, `${M0}-01`, 5600)))
+      await as(DEV, () => api.diesel.create(dfill(vN.id, gamma.id, `${M0}-01`, 300)))
+      // History whose stored customer disagrees with the assignment (old imported data can): reported — month, summary,
+      // cards — under the assignment's customer, Parity, as the full list does.
+      await sqlAs(DEV, `insert into fuel.diesel_entries (company_code, date, vehicle_id, customer_id, station_id, litres, rate, odometer_km) values ('VT', '${M1}-20', '${vN.id}', '${alpha.id}', '${station.id}', 40, 95, 250);
+        insert into audit.events (actor_kind, actor_user_id, actor_role, action, module, record_type, record_id) select 'SESSION', '${P.DEV}', 'DEV', 'CREATED', 'Diesel', 'Diesel entry', id from fuel.diesel_entries where vehicle_id = '${vN.id}' and odometer_km = 250;`)
+
+      const strip = (x: unknown) => JSON.parse(JSON.stringify(x, (k, v) => (k === "prevOdometerKm" ? undefined : v)))
+      const byKey = (rows: { customerId: string | null; month: string }[]) => [...rows].sort((a, b) => `${a.customerId}|${a.month}`.localeCompare(`${b.customerId}|${b.month}`))
+      /** Every new read = the full list (as that role gets it through the route) sliced; every page figure the same. */
+      const parity = async (id: RequestIdentity) => {
+        const full = await call<DieselEntry[]>(id, "diesel.list")
+        const vehicles = await call<Vehicle[]>(id, "vehicles.list")
+        const customers = await call<Customer[]>(id, "customers.list")
+        const assignments = await call<VehicleAssignment[]>(id, "assignments.list")
+        const prevAll = previousOdometers(full, vehicles)
+        // Tata Adblue's full list already carries each fill's previous reading among every fill of the vehicle.
+        const prevOf = (e: DieselEntry) => (e.prevOdometerKm !== undefined ? e.prevOdometerKm : (prevAll.get(e.id) ?? null))
+        const expect = (keep: (e: DieselEntry) => boolean) => full.filter(keep).map((e) => ({ ...e, prevOdometerKm: prevOf(e) }))
+        const summary = await call<DieselSummaryRow[]>(id, "diesel.summary")
+        assert.deepEqual(byKey(summary), byKey(dieselSummaryOf(full)), `${id.role}: summary`)
+        const months = [...new Set([M0, M1, M2, ...summary.map((r) => r.month)])].sort()
+        const monthRows = new Map<string, DieselEntry[]>()
+        for (const m of [...months, prevMonthKey(months[0])]) {
+          monthRows.set(m, await call<DieselEntry[]>(id, "diesel.listMonth", m))
+          assert.deepEqual(monthRows.get(m), expect((e) => monthKey(e.date) === m), `${id.role}: listMonth(${m})`)
+        }
+        for (const v of new Set(full.map((e) => e.vehicleId))) assert.deepEqual(await call(id, "diesel.listVehicle", v), expect((e) => e.vehicleId === v), `${id.role}: listVehicle(${v})`)
+
+        const base = { settings: null, drivers: [], trips: [], invoices: [], payments: [], fuelStations: [], vehicles, customers, assignments }
+        const idxF = buildDieselIndex({ ...base, diesel: full } as never)
+        const vendors = new Map()
+        const custMap = new Map(customers.map((c) => [c.id, c]))
+        for (const m of months) {
+          const scoped = [...monthRows.get(m)!, ...monthRows.get(prevMonthKey(m))!].sort(enteredOrder) // as the page's hook merges them
+          const idxS = buildDieselIndex({ ...base, diesel: scoped, dieselSummary: summary } as never)
+          assert.deepEqual(idxS.months, idxF.months, `${id.role} ${m}: months`)
+          assert.deepEqual(strip(idxS.groups), strip(idxF.groups), `${id.role} ${m}: customer groups and their latest change`)
+          const cardsF = customerCards(idxF, m, today)
+          assert.deepEqual(strip(customerCards(idxS, m, today)), strip(cardsF), `${id.role} ${m}: landing cards`)
+          const fleet = (idx: typeof idxF, fills: DieselEntry[]) => fleetExpenditure({ idx, fills, month: m, cards: cardsF.cards, supplies: null, adblue: null })
+          assert.deepEqual(strip(fleet(idxS, scoped)), strip(fleet(idxF, full)), `${id.role} ${m}: fleet fuel-wise`)
+          for (const g of idxF.groups)
+            for (const mm of [m, prevMonthKey(m)]) {
+              const [a, b] = [groupMonth(idxS, g.id, mm, undefined, true), groupMonth(idxF, g.id, mm, undefined, true)]
+              assert.deepEqual(strip(a), strip(b), `${id.role} ${g.slug} ${mm}: customer page`)
+              assert.deepEqual(strip(fuelWise(idxS, a.entries)), strip(fuelWise(idxF, b.entries)), `${id.role} ${g.slug} ${mm}: fuel-wise`)
+              for (const e of b.entries) assert.deepEqual(strip(fillRow(idxS, e)), strip(fillRow(idxF, e)), `${id.role} ${e.id}: KM since last fill`)
+            }
+          const master = (idx: typeof idxF, diesel: DieselEntry[], scope: Parameters<typeof buildMaster>[1]) => strip(buildMaster({ idx, diesel, adblue: [], customers: custMap, vendors }, scope))
+          assert.deepEqual(master(idxS, scoped, inPeriod(m)), master(idxF, full, inPeriod(m)), `${id.role} ${m}: Monthly Master`)
+          // Quarterly / Yearly / FY Masters: the year's (or FY's) months only.
+          const year = m.slice(0, 4)
+          const yearRows = async (ms: string[]) => {
+            const out: DieselEntry[] = []
+            for (const x of ms) out.push(...(await call<DieselEntry[]>(id, "diesel.listMonth", x))) // one request at a time, as PGlite serves them
+            return out.sort(enteredOrder)
+          }
+          const cal = await yearRows(Array.from({ length: 12 }, (_, i) => `${year}-${String(i + 1).padStart(2, "0")}`))
+          const idxY = buildDieselIndex({ ...base, diesel: cal, dieselSummary: summary } as never)
+          assert.deepEqual(master(idxY, cal, inPeriod(year)), master(idxF, full, inPeriod(year)), `${id.role} ${year}: Yearly Master`)
+          for (const q of [1, 2, 3, 4] as const) assert.deepEqual(master(idxY, cal, inQuarter(year, q)), master(idxF, full, inQuarter(year, q)), `${id.role} ${year} Q${q}`)
+          const fy = fyStartYear(`${m}-01`)
+          const fyRows = await yearRows(Array.from({ length: 12 }, (_, i) => monthKey(new Date(Date.UTC(fy, 3 + i, 1)).toISOString())))
+          const idxFy = buildDieselIndex({ ...base, diesel: fyRows, dieselSummary: summary } as never)
+          assert.deepEqual(master(idxFy, fyRows, inFY(fy)), master(idxF, full, inFY(fy)), `${id.role} FY ${fy}`)
+        }
+        // The vehicle page: one vehicle's fills, every month of its history.
+        for (const v of new Set(full.map((e) => e.vehicleId))) {
+          const idxV = buildDieselIndex({ ...base, diesel: await call<DieselEntry[]>(id, "diesel.listVehicle", v) } as never)
+          for (const g of idxF.groups) for (const m of months) assert.deepEqual(strip(vehicleMonth(idxV, g.id, v, m)), strip(vehicleMonth(idxF, g.id, v, m)), `${id.role} ${v} ${g.slug} ${m}: vehicle page`)
+        }
+        return { full, monthRows }
+      }
+
+      const dev = await parity(DEV)
+      const tata = await parity(TATA)
+      // Tata Adblue sees M's fills from M0 only (Alpha's), and their KM Run still counts from Gamma's M1 fill.
+      const mFill = (rows: DieselEntry[]) => rows.find((e) => e.vehicleId === vM.id && e.date === `${M0}-01`)!
+      assert.equal(mFill(tata.monthRows.get(M0)!).prevOdometerKm, 1500, "previous reading: the last fill with an odometer, last month, another customer's")
+      assert.ok(!tata.full.some((e) => e.customerId === gamma.id), "…which Tata Adblue itself never receives")
+      assert.equal(dev.monthRows.get(M1)!.find((e) => e.vehicleId === vO.id)!.prevOdometerKm, 5000, "a vehicle's first fill counts from its go-live opening odometer")
+      assert.equal(dev.monthRows.get(M1)!.find((e) => e.vehicleId === vN.id)!.prevOdometerKm, null, "a first fill has no previous reading")
+      assert.equal(dev.monthRows.get(M1)!.find((e) => e.vehicleId === vN.id)!.customerId, gamma.id, "stored under Alpha, reported under the assignment's customer")
+      assert.ok(!tata.monthRows.get(M1)!.some((e) => e.vehicleId === vN.id), "…so Tata Adblue (Alpha) doesn't get it")
+      assert.ok(dev.monthRows.get(M0)!.some(isTankerFill), "this month's tanker fills are covered too")
+      // Tanker fills, each pump's latest rate: the same as from every fill.
+      assert.deepEqual(await call(DEV, "diesel.listTankerFills"), dev.full.filter(isTankerFill), "tanker fills")
+      const latest = new Map<string, DieselEntry>()
+      for (const e of dev.full) {
+        const cur = latest.get(e.vendorId)
+        if (!isTankerFill(e) && (!cur || e.date > cur.date)) latest.set(e.vendorId, e) // the old dialog: latest date, first entered
+      }
+      assert.deepEqual(await call(DEV, "diesel.lastRates"), Object.fromEntries([...latest].map(([k, e]) => [k, e.rate])), "each pump's latest rate")
+      // Tanker costing reads tanker fills only, so the tanker fills alone give the same cost (browser-held history at ₹0).
+      const T = { id: "t", vendorId: TANKER_SOURCE_ID, tankerId: "tk" }
+      const records = {
+        loads: [{ id: "l1", date: "2026-01-01", createdAt: "1", litres: 100, amount: 9000, tankerId: "tk" }, { id: "l2", date: "2026-01-03", createdAt: "3", litres: 100, amount: 11000, tankerId: "tk" }],
+        external: [],
+        fills: [{ ...T, id: "f1", date: "2026-01-02", createdAt: "2", litres: 60 }, { id: "p1", vendorId: "pump", date: "2026-01-02", createdAt: "2", litres: 500 }, { ...T, id: "f2", date: "2026-01-04", createdAt: "4", litres: 80 }],
+      }
+      assert.deepEqual(valueTankers({ ...records, fills: records.fills.filter(isTankerFill) } as never).costOf, valueTankers(records as never).costOf, "tanker cost from the tanker fills alone")
+
+      // Another user's change: an Owner adds a fill on M1's last day for vehicle M (between 1500 and 1600) — the next
+      // month's first fill now counts from it; the change feed says Diesel, which refreshes every cached month.
+      const before = await changesSince(transact as never, DEV, null)
+      const mid = await as(OWNER, () => api.diesel.create(dfill(vM.id, gamma.id, endOfMonthISO(M1), 1550)))
+      assert.ok((await changesSince(transact as never, DEV, before.cursor)).modules.includes("Diesel"), "the change feed reports it")
+      assert.ok(keysForModules(["Diesel"]).includes("diesel_entries"), "…and refreshes every Diesel month, vehicle and summary query (all under diesel_entries)")
+      assert.equal(mFill(await call<DieselEntry[]>(DEV, "diesel.listMonth", M0)).prevOdometerKm, 1550, "M0's first fill now counts from M1's new last fill")
+      await parity(DEV)
+      await as(OWNER, () => api.diesel.remove(mid.id, "Entered on the wrong vehicle"))
+      assert.equal(mFill(await call<DieselEntry[]>(DEV, "diesel.listMonth", M0)).prevOdometerKm, 1500, "deleted: back to the fill before it")
+      await parity(TATA)
+      await assert.rejects(call(DEV, "diesel.listMonth", "2026-13"), /valid month/)
+
+      /* ------------------------------------------------------------ 12j. Fuel Stations, Dashboard, Reports (1 Dec 2026): the same figures as from every fill */
+      {
+        const { stationLedger, ledgerFor, openingOf, monthlyPurchases, stationMonthsOf, stationPaymentHistory } = await import("@/domain/station-ledger")
+        const { stationTransactions, stationCard, stationSummary } = await import("@/domain/fuel-stations")
+        const { loadsAsStationPurchases } = await import("@/domain/tanker")
+        const { scopeDataset, vendorPayables, dieselByVendor, customerProfitability, vehicleProfitability, invoiceViews } = await import("@/domain/analytics")
+        const { dashboardFigures, reportFigures, withoutLogos } = await import("@/domain/report-figures")
+        const { PERIOD_OPTIONS, rangeForPreset, monthsCovering } = await import("@/domain/periods")
+        const { fyMonths, inFY } = await import("@/domain/financial-year")
+        const { QUARTERS, quarterMonths } = await import("@/domain/quarters")
+        // A cash fill last month (cash at pump: a purchase and a payment in the ledger).
+        await as(DEV, () => api.diesel.create({ ...dfill(vN.id, gamma.id, `${M1}-25`, 280), paymentMode: "CASH" as const }))
+
+        const byKey = (rows: { vendorId: string; companyCode: string; month: string }[]) => [...rows].sort((a, b) => `${a.vendorId}|${a.companyCode}|${a.month}`.localeCompare(`${b.vendorId}|${b.companyCode}|${b.month}`))
+        const fullDs = async (id: RequestIdentity): Promise<Dataset> => ({
+          settings: await call(id, "settings.get"), customers: await call(id, "customers.list"), vehicles: await call(id, "vehicles.list"), drivers: await call(id, "drivers.list"), trips: await call(id, "trips.list"),
+          diesel: await call(id, "diesel.list"), invoices: await call(id, "invoices.list"), payments: await call(id, "payments.list"), assignments: await call(id, "assignments.list"),
+          fuelStations: await call(id, "fuelStations.list"), tankerLoads: await call(id, "tankerLoads.list"), tankers: await call(id, "tankers.list"),
+        })
+        const monthsRead = async (id: RequestIdentity, months: string[]) => {
+          const out: DieselEntry[] = []
+          for (const m of months) out.push(...(await call<DieselEntry[]>(id, "diesel.listMonth", m)))
+          return out.sort(enteredOrder) // as the pages' hook merges them
+        }
+        const yearOf = (y: string) => Array.from({ length: 12 }, (_, i) => `${y}-${String(i + 1).padStart(2, "0")}`)
+
+        for (const id of [DEV, OWNER, EMP]) {
+          const ds = await fullDs(id)
+          const sm = await call<StationMonthRow[]>(id, "diesel.stationMonths")
+          assert.deepEqual(byKey(sm), byKey(stationMonthsOf(ds.diesel)), `${id.role}: station sums`)
+          // Every station's ledger, month by month, and for every period: from the sums = from every fill.
+          const loads = loadsAsStationPurchases(ds.tankerLoads!, ds.tankers)
+          const viaSums = [...monthlyPurchases(sm), ...loads]
+          const viaFills = [...ds.diesel, ...loads]
+          const ledgerMonths = [...new Set(sm.map((r) => r.month))]
+          const years = [...new Set(ledgerMonths.map((m) => m.slice(0, 4)))]
+          const periods: (string[] | undefined)[] = [undefined, ...ledgerMonths.map((m) => [m]), ...years.flatMap((y) => [yearOf(y), ...QUARTERS.map((q) => quarterMonths(y, q))]), ...years.map((y) => fyMonths(Number(y) - 1)), ...years.map((y) => fyMonths(Number(y)))]
+          for (const st of ds.fuelStations.filter((s) => !s.isTanker)) {
+            const a = stationLedger(st.id, viaSums, ds.payments, M0, openingOf(st))
+            const b = stationLedger(st.id, viaFills, ds.payments, M0, openingOf(st))
+            assert.deepEqual(a, b, `${id.role} ${st.name}: monthly ledger`)
+            for (const p of periods) assert.deepEqual(ledgerFor(a, p), ledgerFor(b, p), `${id.role} ${st.name} ${p?.[0] ?? "all"}: ledger for the period`)
+          }
+          // The Fuel Stations page per period type: the period's months (a quarter: its year's) = every fill.
+          const idxF = buildDieselIndex(ds)
+          const page = (fills: DieselEntry[], months: string[] | undefined, match: (t: { date: string }) => boolean, withQuarters = false) =>
+            strip(ds.fuelStations.filter((s) => !s.isTanker).map((st) => {
+              const txns = stationTransactions(st.id, [...fills, ...loads] as DieselEntry[], [], idxF.vehicles)
+              const ledger = stationLedger(st.id, viaSums, ds.payments, M0, openingOf(st))
+              return { card: stationCard(txns, ledger, { match, months }), txns: txns.filter(match), cash: stationPaymentHistory(st.id, ds.payments, fills).filter(match), quarters: withQuarters ? QUARTERS.map((q) => stationSummary(txns.filter((t) => quarterMonths(M0.slice(0, 4), q).includes(t.date.slice(0, 7))))) : null }
+            }))
+          const pageFull = (months: string[] | undefined, match: (t: { date: string }) => boolean, withQuarters = false) =>
+            strip(ds.fuelStations.filter((s) => !s.isTanker).map((st) => {
+              const txns = stationTransactions(st.id, viaFills as DieselEntry[], [], idxF.vehicles)
+              const ledger = stationLedger(st.id, viaFills, ds.payments, M0, openingOf(st))
+              return { card: stationCard(txns, ledger, { match, months }), txns: txns.filter(match), cash: stationPaymentHistory(st.id, ds.payments, ds.diesel).filter(match), quarters: withQuarters ? QUARTERS.map((q) => stationSummary(txns.filter((t) => quarterMonths(M0.slice(0, 4), q).includes(t.date.slice(0, 7))))) : null }
+            }))
+          for (const m of [M0, M1, M2]) assert.deepEqual(page(await monthsRead(id, [m]), [m], (t) => t.date.startsWith(m)), pageFull([m], (t) => t.date.startsWith(m)), `${id.role} ${m}: Fuel Stations, monthly`)
+          const yr = M0.slice(0, 4)
+          const yearFills = await monthsRead(id, yearOf(yr))
+          for (const q of QUARTERS) assert.deepEqual(page(yearFills, quarterMonths(yr, q), (t) => quarterMonths(yr, q).includes(t.date.slice(0, 7)), true), pageFull(quarterMonths(yr, q), (t) => quarterMonths(yr, q).includes(t.date.slice(0, 7)), true), `${id.role} ${yr} Q${q}: Fuel Stations, quarterly`)
+          assert.deepEqual(page(yearFills, yearOf(yr), (t) => t.date.startsWith(yr)), pageFull(yearOf(yr), (t) => t.date.startsWith(yr)), `${id.role} ${yr}: Fuel Stations, yearly`)
+          const fy = Number(M0 >= `${yr}-04` ? yr : Number(yr) - 1)
+          assert.deepEqual(page(await monthsRead(id, fyMonths(fy)), fyMonths(fy), inFY(fy)), pageFull(fyMonths(fy), inFY(fy)), `${id.role} FY ${fy}: Fuel Stations`)
+          // Payables (Dashboard, Payments → pay vendor, the Diesel ledger view), per company: from the sums, no fill.
+          for (const scope of ["GROUP", "VT", "VTHPL"] as const) {
+            const full = scopeDataset(ds, scope)
+            const sums = scopeDataset({ ...ds, diesel: [], stationMonths: sm }, scope)
+            assert.deepEqual(vendorPayables(sums), vendorPayables(full), `${id.role} ${scope}: payables`)
+            const monthDs = scopeDataset({ ...ds, diesel: await monthsRead(id, [M0]), stationMonths: sm }, scope)
+            const range = { from: `${M0}-01`, to: endOfMonthISO(M0) }
+            assert.deepEqual(dieselByVendor(monthDs, range), dieselByVendor(full, range), `${id.role} ${scope}: Diesel ledger view, vendors`)
+          }
+          // Vehicles and Customers lists: profitability over the financial year to date, from its months.
+          const fyRange = rangeForPreset("fy_to_date")
+          const fyDs = { ...ds, diesel: await monthsRead(id, monthsCovering(fyRange)) }
+          assert.deepEqual(strip(vehicleProfitability(fyDs, fyRange)), strip(vehicleProfitability(ds, fyRange)), `${id.role}: vehicle profitability`)
+          assert.deepEqual(strip(customerProfitability(fyDs, fyRange, invoiceViews(fyDs, today))), strip(customerProfitability(ds, fyRange, invoiceViews(ds, today))), `${id.role}: customer profitability`)
+          // Dashboard and Reports, worked out on the server = the pages' old calculation over every fill.
+          for (const { value: preset } of PERIOD_OPTIONS)
+            for (const scope of id === DEV ? (["GROUP", "VT", "VTHPL"] as const) : (["GROUP"] as const)) {
+              assert.deepEqual(await call(id, "reports.dashboard", preset, scope), withoutLogos(dashboardFigures(scopeDataset(ds, scope), preset, today)), `${id.role} ${preset} ${scope}: Dashboard`)
+              assert.deepEqual(await call(id, "reports.figures", preset, scope), withoutLogos(reportFigures(scopeDataset(ds, scope), preset, today)), `${id.role} ${preset} ${scope}: Reports`)
+            }
+        }
+        // The AdBlue profiles have no Dashboard or Reports; bad arguments are refused.
+        for (const id of [TATA, ADB]) for (const m of ["reports.dashboard", "reports.figures", "diesel.stationMonths"]) await assert.rejects(call(id, m, "this_month", "GROUP"), /refused by the method list/, `${id.role}: ${m}`)
+        await assert.rejects(call(DEV, "reports.dashboard", "next_year", "GROUP"), /valid period/)
+        await assert.rejects(call(DEV, "reports.figures", "this_month", "ACME"), /valid company/)
+      }
+    }
   }
 
   /* ---------------------------------------------------------------- 13. the shared database is never reset from the app */
@@ -1460,7 +1762,7 @@ async function main() {
   const backupRes = await db.exec(backupSql)
   const doc = (backupRes.at(-1)!.rows[0] as { backup: { row_counts: Record<string, number>; tables: Record<string, unknown[] | null> } }).backup
   for (const [t, n] of Object.entries(doc.row_counts)) assert.equal((doc.tables[t] ?? []).length, n, `backup complete: ${t}`)
-  assert.ok(doc.row_counts["fuel.diesel_entries"] >= 5 && doc.row_counts["billing.invoices"] === 2 && doc.row_counts["core.customers"] === 6) // Minda, TEPL, Alpha, Beta, Gamma (12d), Epsilon (12e)
+  assert.ok(doc.row_counts["fuel.diesel_entries"] >= 5 && doc.row_counts["billing.invoices"] === 2 && doc.row_counts["core.customers"] === 7) // Minda, TEPL, Alpha, Beta, Gamma (12d), Epsilon (12e), Parity (12i)
   const count = async (t: string) => Number(((await db.query<{ n: number }>(`select count(*)::int as n from ${t}`)).rows[0]).n)
   const before = { profiles: await count("public.profiles"), identities: await count("auth.identities"), users: await count("auth.users"), events: await count("audit.events"), reviews: await count("audit.reviews") }
   const resetSql = readFileSync(new URL("03-reset-business-data.sql", scripts), "utf8")

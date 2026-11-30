@@ -23,7 +23,7 @@ export function TripList() {
   const can = useCan()
   const [scope] = useCompanyScope()
   const finance = can("finance", "view")
-  const { data: ds, isLoading } = useDataset()
+  const { data: ds, isLoading } = useDataset({ diesel: "none" }) // reads no diesel fill
   const [period, setPeriod] = useState<PeriodPreset>("this_month")
   const [q, setQ] = useState("")
   const [customer, setCustomer] = useState(ALL)

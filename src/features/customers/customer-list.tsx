@@ -10,7 +10,7 @@ import { Money, NoAccess } from "@/components/shared/misc"
 import { PageHeader } from "@/components/shared/page-header"
 import { CompanyBadge, StatusBadge } from "@/components/shared/status-badge"
 import { customerProfitability, invoiceViews, type CustomerProfit } from "@/domain/analytics"
-import { rangeForPreset } from "@/domain/periods"
+import { monthsCovering, rangeForPreset } from "@/domain/periods"
 import { PRICING_MODELS } from "@/domain/pricing"
 import { useDataset } from "@/lib/api/hooks"
 import { useCan, useCompanyScope } from "@/lib/app-state"
@@ -21,7 +21,7 @@ import { cn, matchesSearch } from "@/lib/utils"
 export function CustomerList() {
   const can = useCan()
   const [scope] = useCompanyScope()
-  const { data: ds, isLoading } = useDataset()
+  const { data: ds, isLoading } = useDataset({ diesel: { months: monthsCovering(rangeForPreset("fy_to_date")) } }) // profitability: the financial year to date
   const [q, setQ] = useState("")
   const [unit, setUnit] = useState(ALL)
   const [status, setStatus] = useState("ACTIVE")

@@ -11,18 +11,8 @@ import { DataTable } from "@/components/shared/data-table"
 import { Money, NoAccess, PageSkeleton, PeriodSelect } from "@/components/shared/misc"
 import { PageHeader } from "@/components/shared/page-header"
 import { StatsCard } from "@/components/shared/stats-card"
-import {
-  AGING_BUCKETS,
-  cashFlow,
-  customerProfitability,
-  invoiceViews,
-  monthlySeries,
-  profitAndLoss,
-  receivablesAging,
-  vehicleProfitability,
-  type PnLLine,
-} from "@/domain/analytics"
-import { monthKeysInRange, rangeForPreset, type PeriodPreset } from "@/domain/periods"
+import { AGING_BUCKETS, type PnLLine } from "@/domain/analytics"
+import { type PeriodPreset } from "@/domain/periods"
 import {
   BreakdownDonut,
   CashTrendChart,
@@ -30,7 +20,7 @@ import {
   RevenueTrendChart,
   VehicleProfitChart,
 } from "@/features/analytics/charts"
-import { useDataset, useIndustrialSupplies, useTankers } from "@/lib/api/hooks"
+import { useCustomers, useIndustrialSupplies, useReportFigures, useTankers } from "@/lib/api/hooks"
 import { industrialInView, industrialReport } from "@/domain/industrial"
 import { tankerLabel } from "@/domain/tanker"
 import { IndustrialReport } from "@/features/diesel/industrial-report"
@@ -39,8 +29,6 @@ import { businessUnitLabel } from "@/lib/constants"
 import { downloadCsv } from "@/lib/csv"
 import { formatINR, formatDateLong, formatMonthKey, formatNumber, formatPercent, todayISO } from "@/lib/format"
 import { cn } from "@/lib/utils"
-import { buildDieselIndex } from "@/domain/diesel"
-import { fuelWise } from "@/domain/expenditure"
 import { fuelTheme } from "@/lib/fuel-theme"
 import { FuelBadge } from "@/components/shared/fuel-badge"
 import { FuelTypeTable } from "@/features/diesel/fuel-type-summary"
@@ -58,7 +46,6 @@ const TABS = [
 export function ReportsView({ initialTab }: { initialTab?: string }) {
   const can = useCan()
   const [scope] = useCompanyScope()
-  const { data: ds, isLoading } = useDataset()
   const supplies = useIndustrialSupplies()
   const tankers = useTankers()
   const financeReports = can("reports", "finance")
@@ -67,26 +54,11 @@ export function ReportsView({ initialTab }: { initialTab?: string }) {
   const [period, setPeriod] = useState<PeriodPreset>("fy_to_date")
   const today = todayISO()
 
-  const r = useMemo(() => {
-    if (!ds) return null
-    const range = rangeForPreset(period)
-    const views = invoiceViews(ds, today)
-    const earliest = ds.trips.reduce((m, t) => (t.date < m ? t.date : m), today)
-    const months = monthKeysInRange(range, 12, earliest)
-    return {
-      range,
-      months,
-      series: monthlySeries(ds, months),
-      customers: customerProfitability(ds, range, views).filter((c) => c.trips > 0 || c.outstanding > 0),
-      vehicles: vehicleProfitability(ds, range).filter((v) => v.trips > 0 || v.totalCost > 0),
-      pnl: profitAndLoss(ds, range),
-      cash: cashFlow(ds, range),
-      aging: receivablesAging(ds, views, today),
-      types: new Map(ds.settings.vehicleTypes.map((t) => [t.code, t.name])),
-      // Fuel by type: the period's fills split by their vehicle's fuel (fuelWise — the same figures as the Diesel pages).
-      fuels: fuelWise(buildDieselIndex(ds), ds.diesel.filter((e) => e.date >= range.from && e.date <= range.to)),
-    }
-  }, [ds, period, today])
+  // Worked out on the server (domain/report-figures.ts): only the figures come to the browser.
+  const { data: r, isLoading } = useReportFigures(period, scope, can("reports"))
+  // The Industrial tab: the company's customers (as scopeDataset scopes them).
+  const allCustomers = useCustomers().data
+  const customers = useMemo(() => (allCustomers ?? []).filter((c) => scope === "GROUP" || c.companyCode === scope), [allCustomers, scope])
 
   if (!can("reports")) return <NoAccess what="reports" />
   if (isLoading || !r) return <PageSkeleton />
@@ -172,7 +144,7 @@ export function ReportsView({ initialTab }: { initialTab?: string }) {
             {exportBtn(() =>
               downloadCsv(
                 "vehicle-profitability",
-                r.vehicles.map((v) => ({ Vehicle: v.vehicle.regNo, Type: r.types.get(v.vehicle.typeCode), "Fuel type": fuelTheme(v.vehicle.fuelType).label, Trips: v.trips, Km: v.km, Revenue: v.revenue, "Fuel cost": v.diesel, Driver: v.driver, Maintenance: v.maintenance, Fixed: v.fixed, Contribution: v.contribution, "Cost/km": v.costPerKm, Kmpl: v.kmpl }))
+                r.vehicles.map((v) => ({ Vehicle: v.vehicle.regNo, Type: r.types[v.vehicle.typeCode], "Fuel type": fuelTheme(v.vehicle.fuelType).label, Trips: v.trips, Km: v.km, Revenue: v.revenue, "Fuel cost": v.diesel, Driver: v.driver, Maintenance: v.maintenance, Fixed: v.fixed, Contribution: v.contribution, "Cost/km": v.costPerKm, Kmpl: v.kmpl }))
               )
             )}
           </div>
@@ -186,7 +158,7 @@ export function ReportsView({ initialTab }: { initialTab?: string }) {
             dense
             columns={[
               { id: "v", header: "Vehicle", sortValue: (v) => v.vehicle.regNo, cell: (v) => <span className="font-medium">{v.vehicle.regNo}</span>, footer: `${r.vehicles.length} vehicles` },
-              { id: "type", header: "Type", hideOnMobile: true, cell: (v) => <span className="text-muted-foreground">{r.types.get(v.vehicle.typeCode)}</span> },
+              { id: "type", header: "Type", hideOnMobile: true, cell: (v) => <span className="text-muted-foreground">{r.types[v.vehicle.typeCode]}</span> },
               { id: "fuel", header: "Fuel", hideOnMobile: true, sortValue: (v) => v.vehicle.fuelType, cell: (v) => <FuelBadge fuel={v.vehicle.fuelType} /> },
               { id: "km", header: "Km", align: "right", hideOnMobile: true, sortValue: (v) => v.km, cell: (v) => formatNumber(v.km) },
               { id: "rev", header: "Revenue", align: "right", sortValue: (v) => v.revenue, cell: (v) => <Money value={v.revenue} />, footer: <Money value={r.vehicles.reduce((s, v) => s + v.revenue, 0)} /> },
@@ -366,10 +338,10 @@ export function ReportsView({ initialTab }: { initialTab?: string }) {
             part of vehicle profitability, vehicle diesel cost, KM or mileage (domain/industrial.ts). */}
         <TabsContent value="industrial" className="mt-4 space-y-4">
           {(() => {
-            const inView = new Set(ds!.customers.map((c) => c.id))
+            const inView = new Set(customers.map((c) => c.id))
             const match = (e: { date: string; customerId: string }) => industrialInView([e], r.range, inView).length === 1
             const rep = industrialReport(industrialInView(supplies.data ?? [], r.range, inView))
-            const customerName = (id: string) => ds!.customers.find((c) => c.id === id)?.name ?? "Unknown customer"
+            const customerName = (id: string) => customers.find((c) => c.id === id)?.name ?? "Unknown customer"
             const tankerName = (id: string) => {
               const t = tankers.data?.find((x) => x.id === id)
               return t ? tankerLabel(t) : "Unknown tanker"

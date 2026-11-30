@@ -110,6 +110,11 @@ export function useCurrentMonth() {
   return useSyncExternalStore(subscribeMidnight, currentMonth, currentMonth)
 }
 
+/** Today in India ("yyyy-MM-dd"); a tab left open re-renders at India midnight (and when it becomes visible). */
+export function useToday() {
+  return useSyncExternalStore(subscribeMidnight, todayISO, todayISO)
+}
+
 export function useCompanyScope(): [CompanyScope, (s: CompanyScope) => void] {
   const scope = useSyncExternalStore(
     subscribe,

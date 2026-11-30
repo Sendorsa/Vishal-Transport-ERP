@@ -21,7 +21,7 @@ import { asOfMonth, statusOn } from "@/domain/status-history"
 import { assignmentIndex, handoverFrom } from "@/domain/assignments"
 import { fillRow, findGroup, monthLabel, monthProgress, prevMonthKey, shortMonthLabel, vehicleMonth } from "@/domain/diesel"
 import { useCan, useRole } from "@/lib/app-state"
-import { useAdBlueEntries, useDeleteDiesel } from "@/lib/api/hooks"
+import { useAdBlueEntries, useDeleteDiesel, useVehicles } from "@/lib/api/hooks"
 import { isTankerFill, tankerLabel, tankerOf } from "@/domain/tanker"
 import { adBlueStats } from "@/domain/adblue"
 import { fuelLabel } from "@/lib/constants"
@@ -40,8 +40,10 @@ import { hasOwnerAuthority } from "@/lib/permissions"
 export function VehicleDiesel({ slug, month, reg }: { slug: string; month: string; reg: string }) {
   const can = useCan()
   const router = useRouter()
-  const { idx, ds, isLoading } = useDieselIndex()
-  const allMonths = useDieselMonthOptions(idx)
+  const allMonths = useDieselMonthOptions()
+  // This vehicle's fills, every month (the monthly history below), never the whole fleet's.
+  const vehicleId = useVehicles().data?.find((v) => v.regNo.toLowerCase() === reg.toLowerCase())?.id
+  const { idx, ds, isLoading } = useDieselIndex(vehicleId ? { vehicleId } : "none")
   useSyncDieselMonth(month)
   const adblue = useAdBlueEntries()
   const monthLock = useMonthLock(month)

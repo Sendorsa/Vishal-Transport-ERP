@@ -208,7 +208,7 @@ async function main() {
   }
   assert.ok(!("remove" in api.invoices) && "cancel" in api.invoices) // invoices are cancelled, kept for audit
   assert.ok(!("remove" in api.monthLocks) && !("remove" in api.settings))
-  assert.deepEqual(Object.keys(api.audit).sort(), ["checkRestore", "editedIds", "history", "list", "markReviewed", "restoreDeleted", "unreviewedDeletions"]) // audit events can't be deleted, even your own
+  assert.deepEqual(Object.keys(api.audit).sort(), ["checkRestore", "editedIds", "history", "list", "markReviewed", "options", "page", "restoreDeleted", "unreviewedDeletions"]) // audit events can't be deleted, even your own
 
   /* ---------------------------------------------------------------- 9. Mandatory deletion reason (API, every delete path) */
   const r = await api.diesel.create(fill(70, odo0 + 2100))

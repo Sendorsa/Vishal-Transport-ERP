@@ -29,7 +29,7 @@ import { PaymentModal } from "./payment-modal"
 export function PaymentList({ openNew }: { openNew?: boolean }) {
   const can = useCan()
   const [scope] = useCompanyScope()
-  const { data: ds, isLoading } = useDataset()
+  const { data: ds, isLoading } = useDataset({ diesel: "none" }) // reads no diesel fill
   const del = useDeletePayment()
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [tab, setTab] = useState<"ALL" | "IN" | "OUT">("ALL")

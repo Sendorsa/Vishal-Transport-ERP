@@ -34,7 +34,7 @@ export function InvoiceList({ initialStatus }: { initialStatus?: string }) {
   const [role] = useRole()
   const [openingOpen, setOpeningOpen] = useState(false)
   const [scope] = useCompanyScope()
-  const { data: ds, isLoading } = useDataset()
+  const { data: ds, isLoading } = useDataset({ diesel: "none" }) // reads no diesel fill
   const [period, setPeriod] = useState<PeriodPreset>("fy_to_date")
   const [q, setQ] = useState("")
   const [status, setStatus] = useState(initialStatus && STATUS_OPTIONS.some((s) => s.value === initialStatus) ? initialStatus : ALL)

@@ -1,7 +1,7 @@
 "use client"
 
-import { useMemo, useState } from "react"
-import { CheckCheck, ScrollText, Trash2, Undo2 } from "lucide-react"
+import { useEffect, useMemo, useState } from "react"
+import { CheckCheck, ChevronLeft, ChevronRight, ScrollText, Trash2, Undo2 } from "lucide-react"
 import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
@@ -14,9 +14,9 @@ import { ALL, FilterSelect, SearchBar } from "@/components/shared/filter-bar"
 import { EmptyState, NoAccess, PageSkeleton } from "@/components/shared/misc"
 import { PageHeader } from "@/components/shared/page-header"
 import { StatusBadge } from "@/components/shared/status-badge"
-import { ACTION_LABEL, actorLabel, deletionReasonError, deletionStatus, formatAuditTime, matchesAudit, summarizeChanges, type AuditFilter } from "@/domain/audit"
+import { ACTION_LABEL, actorLabel, deletionReasonError, deletionStatus, formatAuditTime, summarizeChanges, type AuditFilter } from "@/domain/audit"
 import type { AuditLogRow } from "@/lib/api"
-import { useAuditLog, useMarkReviewed, useRestoreCheck, useRestoreDeleted } from "@/lib/api/hooks"
+import { AUDIT_PAGE_SIZE, useAuditOptions, useAuditPage, useMarkReviewed, useRestoreCheck, useRestoreDeleted, useUnreviewedDeletions } from "@/lib/api/hooks"
 import { useCan, useRole } from "@/lib/app-state"
 import { formatDate, formatINR } from "@/lib/format"
 import { LEGACY_ROLES, ROLES, hasOwnerAuthority, roleLabel } from "@/lib/permissions"
@@ -62,8 +62,15 @@ function recordHref(e: AuditLogRow): string | null {
   }
 }
 
-/** A deletion the Owner hasn't reviewed yet. */
-const toReview = (e: AuditLogRow) => e.action === "DELETED" && !e.review && !e.restoredBy
+/** `value`, once it has stopped changing for `ms`. */
+function useDebounced<T>(value: T, ms: number) {
+  const [v, setV] = useState(value)
+  useEffect(() => {
+    const t = setTimeout(() => setV(value), ms)
+    return () => clearTimeout(t)
+  }, [value, ms])
+  return v
+}
 
 /** Needs review / Reviewed / Restored — restoration and review stay separate (domain/audit.ts → deletionStatus). */
 function DeletionStatusBadge({ e }: { e: AuditLogRow }) {
@@ -94,7 +101,6 @@ export function AuditLog() {
   const allowed = can("audit")
   const [role] = useRole()
   const isOwner = hasOwnerAuthority(role) // review, badge and restore: the Owner and Dev
-  const log = useAuditLog(allowed)
   const ref = useRefLookup()
   const [f, setF] = useState<AuditFilter>({})
   const [openId, setOpenId] = useState<string | null>(null)
@@ -103,24 +109,33 @@ export function AuditLog() {
   const [restoring, setRestoring] = useState<AuditLogRow | null>(null)
   const set = (k: keyof AuditFilter) => (v: string) => setF((x) => ({ ...x, [k]: v === ALL ? undefined : v || undefined }))
 
-  const rows = useMemo(() => (log.data ?? []).filter((e) => matchesAudit(e, f) && (!needsReview || toReview(e))), [log.data, f, needsReview])
+  // Typed filters ask the server once the typing pauses, not on every key.
+  const q = useDebounced(f.q, 350)
+  const recordId = useDebounced(f.recordId, 350)
+  const filter = useMemo(() => ({ ...f, q, recordId, needsReview: needsReview || undefined }), [f, q, recordId, needsReview])
+  // The page belongs to its filters: any filter change starts again at page 1.
+  const filterKey = JSON.stringify(filter)
+  const [paging, setPaging] = useState({ key: filterKey, page: 0 })
+  const page = paging.key === filterKey ? paging.page : 0
+  const goTo = (p: number) => setPaging({ key: filterKey, page: p })
+
+  const log = useAuditPage(filter, page, allowed)
+  const opts = useAuditOptions(allowed)
+  const pending = useUnreviewedDeletions(allowed && isOwner).data ?? 0
+  const rows = log.data?.rows ?? []
+  const total = log.data?.total ?? 0
+  const pageCount = Math.max(1, Math.ceil(total / AUDIT_PAGE_SIZE))
+  // Fewer events than before (reviewed, filtered): a page past the end moves back to the last one.
+  if (log.data && !log.isPlaceholderData && page >= pageCount && page > 0) goTo(pageCount - 1)
   // Looked up by id so the dialog shows the review as soon as it's saved.
-  const open = (log.data ?? []).find((e) => e.id === openId) ?? null
-  const options = useMemo(() => {
-    const data = log.data ?? []
-    return {
-      users: [...new Set(data.map((e) => actorLabel(e.actor)))].sort(),
-      modules: [...new Set(data.map((e) => e.module))].sort(),
-    }
-  }, [log.data])
+  const open = rows.find((e) => e.id === openId) ?? null
 
   if (!allowed) return <NoAccess what="the audit log" />
   if (log.isLoading) return <PageSkeleton />
-  if (log.error) return <EmptyState icon={ScrollText} title="Audit log unavailable" description={log.error instanceof Error ? log.error.message : undefined} />
+  if (log.error && !log.data) return <EmptyState icon={ScrollText} title="Audit log unavailable" description={log.error instanceof Error ? log.error.message : undefined} />
 
   const filtered = Object.values(f).some(Boolean) || needsReview
-  const pending = (log.data ?? []).filter(toReview).length
-  const shownToReview = rows.filter(toReview).map((e) => e.id)
+  const shownToReview = log.data?.toReview ?? [] // every matching deletion to review, on every page
   const review = async (ids: string[]) => {
     const n = await markReviewed.mutateAsync(ids)
     toast.success(`${n} deletion${n === 1 ? "" : "s"} marked as reviewed`)
@@ -156,9 +171,9 @@ export function AuditLog() {
         <SearchBar value={f.q ?? ""} onChange={set("q")} placeholder="Search record, field, reason…" />
         <Input type="date" value={f.from ?? ""} onChange={(e) => set("from")(e.target.value)} className="h-8 w-36 bg-background" aria-label="From date" title="From date" />
         <Input type="date" value={f.to ?? ""} onChange={(e) => set("to")(e.target.value)} className="h-8 w-36 bg-background" aria-label="To date" title="To date" />
-        <FilterSelect value={f.user ?? ALL} onChange={set("user")} placeholder="Users" options={options.users.map((u) => ({ value: u, label: u }))} />
+        <FilterSelect value={f.user ?? ALL} onChange={set("user")} placeholder="Users" options={(opts.data?.users ?? []).map((u) => ({ value: u, label: u }))} />
         <FilterSelect value={f.role ?? ALL} onChange={set("role")} placeholder="Roles" options={[...[...ROLES, ...LEGACY_ROLES].map((r) => ({ value: r.value, label: r.label })), { value: "SYSTEM", label: "System" }]} />
-        <FilterSelect value={f.module ?? ALL} onChange={set("module")} placeholder="Modules" options={options.modules.map((m) => ({ value: m, label: m }))} />
+        <FilterSelect value={f.module ?? ALL} onChange={set("module")} placeholder="Modules" options={(opts.data?.modules ?? []).map((m) => ({ value: m, label: m }))} />
         <FilterSelect value={f.action ?? ALL} onChange={set("action")} placeholder="Actions" options={(Object.keys(ACTION_LABEL) as AuditAction[]).map((a) => ({ value: a, label: ACTION_LABEL[a] }))} />
         <Input value={f.recordId ?? ""} onChange={(e) => set("recordId")(e.target.value)} placeholder="Record ID" className="h-8 w-36 bg-background" />
         {filtered && (
@@ -184,7 +199,8 @@ export function AuditLog() {
         data={rows}
         getRowId={(e) => e.id}
         dense
-        pageSize={50}
+        pageSize={AUDIT_PAGE_SIZE}
+        className={log.isPlaceholderData ? "opacity-60 transition-opacity" : undefined}
         onRowClick={(e) => setOpenId(e.id)}
         emptyMessage={filtered ? "No events match these filters." : "No activity recorded yet. Events appear here as people add, edit or delete records."}
         columns={[
@@ -236,6 +252,26 @@ export function AuditLog() {
           },
         ]}
       />
+      {total > AUDIT_PAGE_SIZE && (
+        <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
+          <span className="num">
+            {page * AUDIT_PAGE_SIZE + 1}–{Math.min(total, (page + 1) * AUDIT_PAGE_SIZE)} of {total.toLocaleString("en-IN")} events
+          </span>
+          <div className="flex items-center gap-1">
+            <Button variant="outline" size="icon-sm" disabled={page === 0} onClick={() => goTo(page - 1)}>
+              <ChevronLeft />
+              <span className="sr-only">Previous page</span>
+            </Button>
+            <span className="num px-1">
+              {page + 1} / {pageCount}
+            </span>
+            <Button variant="outline" size="icon-sm" disabled={page >= pageCount - 1} onClick={() => goTo(page + 1)}>
+              <ChevronRight />
+              <span className="sr-only">Next page</span>
+            </Button>
+          </div>
+        </div>
+      )}
 
       {open && (
         <Dialog open onOpenChange={(o) => !o && setOpenId(null)}>

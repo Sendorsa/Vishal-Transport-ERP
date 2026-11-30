@@ -18,8 +18,8 @@ export type PeriodMode = "month" | "quarter" | "year" | "fy" | "all"
  * Monthly / Quarterly / Yearly (calendar, Jan–Dec) / Financial Year (Apr–Mar) / All time — a date predicate
  * and a label, all over the same transactions.
  */
-export function usePeriod(idx: Parameters<typeof useDieselMonthOptions>[0]) {
-  const months = useDieselMonthOptions(idx)
+export function usePeriod() {
+  const months = useDieselMonthOptions()
   const [month, setMonth] = useDieselMonth(months)
   const years = [...new Set([todayISO().slice(0, 4), ...months.map((m) => m.slice(0, 4))])].sort().reverse()
   const [mode, setMode] = useState<PeriodMode>("month")

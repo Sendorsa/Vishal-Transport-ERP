@@ -5,9 +5,9 @@ import { CheckCheck, Wallet } from "lucide-react"
 import { toast } from "sonner"
 import { Button } from "@/components/ui/button"
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover"
-import { actorLabel, formatAuditTime, vehicleDeletionsToReview } from "@/domain/audit"
+import { actorLabel, formatAuditTime } from "@/domain/audit"
 import { vehicleOutstanding } from "@/domain/tyre"
-import { useAuditLog, useMarkReviewed } from "@/lib/api/hooks"
+import { useMarkReviewed, useVehicleDeletionsToReview } from "@/lib/api/hooks"
 import { useCan, useRole } from "@/lib/app-state"
 import { formatINR } from "@/lib/format"
 import { hasOwnerAuthority } from "@/lib/permissions"
@@ -22,11 +22,12 @@ export function VehicleDeletionsIndicator({ vehicleId }: { vehicleId: string }) 
   const can = useCan()
   const [role] = useRole()
   const allowed = hasOwnerAuthority(role) && can("audit")
-  const log = useAuditLog(allowed)
+  const log = useVehicleDeletionsToReview(vehicleId, allowed)
   const markReviewed = useMarkReviewed()
-  const items = allowed ? vehicleDeletionsToReview(log.data ?? [], vehicleId) : []
+  const items = (allowed && log.data?.rows) || []
   if (!items.length) return null
-  const n = items.length
+  const ids = log.data?.toReview ?? [] // every one, also beyond the 50 listed
+  const n = log.data?.total ?? items.length
   const what = `${n} deletion${n === 1 ? "" : "s"} to review`
 
   return (
@@ -57,7 +58,7 @@ export function VehicleDeletionsIndicator({ vehicleId }: { vehicleId: string }) 
             size="sm"
             disabled={markReviewed.isPending}
             onClick={async () => {
-              const done = await markReviewed.mutateAsync(items.map((e) => e.id))
+              const done = await markReviewed.mutateAsync(ids)
               toast.success(`${done} deletion${done === 1 ? "" : "s"} marked as reviewed`)
             }}
           >
