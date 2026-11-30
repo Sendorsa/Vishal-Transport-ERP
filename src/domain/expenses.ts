@@ -4,6 +4,7 @@
  * the listing filters. Nothing here is stored: statuses and balances are calculated on every read.
  */
 import { expiryOf } from "@/domain/compliance"
+import { assignmentIndex, assignmentOn, type AssignmentPeriod } from "@/domain/assignments"
 import { round2 } from "@/lib/format"
 import type { BrokerEntryType, Expense, ExpenseMonthLock, ExpenseSection, NewEntity } from "@/lib/types"
 
@@ -354,6 +355,26 @@ export interface ExpenseFilters {
 }
 export const NO_FILTERS: ExpenseFilters = { search: "", vehicleId: "", company: "", customer: "", description: "", from: "", to: "", taxType: "", provider: "", broker: "", status: "" }
 export const NO_CUSTOMER = "__none"
+
+/**
+ * The customer filter's sections (Road Tax: owner 27 Nov 2026; Insurance and Fitness: 1 Dec 2026). Each record's
+ * customer is its vehicle's assignment on the record's own date, read from the assignment history when shown — never
+ * today's `assignedCustomerId`, and never only the value stamped at save, so a later back-dated transfer is respected.
+ */
+export const CUSTOMER_FILTER_SECTIONS: readonly ExpenseSection[] = ["ROAD_TAX", "INSURANCE", "FITNESS"]
+
+/**
+ * vehicle id + date → the customer assigned that day, or null (no assignment then). Dates inclusive; an open-ended
+ * (current) assignment covers every later date (`assignmentOn`).
+ */
+export function customerOnDate(assignments: AssignmentPeriod[]) {
+  const idx = assignmentIndex(assignments)
+  return (vehicleId: string | undefined, date: string): string | null => (vehicleId && date ? (assignmentOn(idx, vehicleId, date)?.customerId ?? null) : null)
+}
+
+/** The customer a record is shown and filtered under: in those sections its vehicle's customer on its date, else the stored one. */
+export const customerOfRecord = (x: Pick<Expense, "section" | "vehicleIds" | "date" | "customerId">, customerOn: (vehicleId: string | undefined, date: string) => string | null) =>
+  CUSTOMER_FILTER_SECTIONS.includes(x.section) && x.vehicleIds[0] ? customerOn(x.vehicleIds[0], x.date) : x.customerId
 
 /** `regs`: the entry's registrations; `status`: its validity or payment status. */
 /** `extra`: more text the search covers (a fine's driver name and DL number, from the driver master). */

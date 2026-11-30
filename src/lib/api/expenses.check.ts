@@ -542,6 +542,71 @@ async function main() {
     assert.deepEqual(all().filter((x) => x.section === "ROAD_TAX" && expenseMatches(x, { ...NO_FILTERS, description: textKey("permit  fee") }, [], null)).map((x) => x.id), [fresh.id], "a newly added description is filterable at once")
   }
 
+  /* 9b. Insurance and Fitness → Filter by Customer: the vehicle's customer on each record's date (owner, 1 Dec 2026) */
+  {
+    const { customerOnDate, customerOfRecord, CUSTOMER_FILTER_SECTIONS, NO_CUSTOMER } = await import("@/domain/expenses")
+    const { expenseSectionAllowed } = await import("@/lib/permissions")
+    const [c1, c2] = (await api.customers.list()).filter((c) => c.status === "ACTIVE")
+    // A new spare vehicle (no customer, no assignment at all), so the check controls its whole history.
+    const veh = await api.vehicles.create({ regNo: "TN70ZZ9901", companyCode: "VT", typeCode: v1.typeCode, make: "", model: "", year: 0, seats: 55, fuelType: "DIESEL", mileageKmpl: 4.3, ownership: "OWNED", ownerName: null, status: "ACTIVE", odometerKm: 0, assignedCustomerId: null, defaultDriverId: null, insurance: { provider: "", policyNo: "", validTill: "", premium: 0 }, roadTax: { validTill: "", amount: 0, period: "ANNUAL" }, fitnessValidTill: "", permitValidTill: "", emiAmount: 0, notes: "" } as never)
+    assert.ok(!readCollection("vehicle_assignments").some((a) => a.vehicleId === veh.id), "no assignment yet")
+    const ins = (date: string, provider = "New India") => api.expenses.create(base("INSURANCE", { vehicleIds: [veh.id], provider, policyNo: `P-${date}`, amount: 1000, validFrom: date, validTill: "2027-09-30", paymentMode: "NEFT", date }))
+    const fit = (date: string) => api.expenses.create(base("FITNESS", { vehicleIds: [veh.id], description: "FC FEES", amount: 500, date }))
+    const iNone = await ins("2026-09-20") // before any assignment: no customer that day
+    await api.vehicles.transfer(veh.id, c1.id, "2026-10-01", "Check: customer filter history")
+    const fStart = await fit("2026-10-01") // the assignment's first day
+    const iLast = await ins("2026-10-14", "United India") // its last day (the move below ends it on the 14th)
+    await api.vehicles.transfer(veh.id, c2.id, "2026-10-15", "Check: customer filter history")
+    const fMoved = await fit("2026-10-15") // the new assignment's first day
+    const iC2 = await ins("2026-10-20")
+    const fLate = await fit("2026-10-25") // saved under c2 …
+    await api.vehicles.transfer(veh.id, c1.id, "2026-10-22", "Check: back-dated return") // … then a back-dated return to c1 from the 22nd
+    const iOpen = await ins("2026-11-10") // the current, open-ended assignment
+    assert.deepEqual([iNone.customerId, iLast.customerId, iC2.customerId, fLate.customerId], [null, c1.id, c2.id, c2.id], "stamped on save from that day's assignment")
+
+    const on = customerOnDate(readCollection("vehicle_assignments"))
+    const ids = [iNone, fStart, iLast, fMoved, iC2, fLate, iOpen].map((x) => x.id)
+    const recs = all().filter((x) => ids.includes(x.id)).map((x) => ({ ...x, customerId: customerOfRecord(x, on) })) // as the page shows them
+    const shown = (section: "INSURANCE" | "FITNESS", customer: string, f: Partial<typeof NO_FILTERS> = {}) =>
+      recs.filter((x) => x.section === section && expenseMatches(x, { ...NO_FILTERS, ...f, customer }, [normReg(veh.regNo)], null)).map((x) => x.id).sort()
+    const sorted = (...xs: { id: string }[]) => xs.map((x) => x.id).sort()
+    // All Customers (the default and the cleared filter): every record of the section.
+    assert.deepEqual(shown("INSURANCE", ""), sorted(iNone, iLast, iC2, iOpen), "Insurance · All Customers")
+    assert.deepEqual(shown("FITNESS", ""), sorted(fStart, fMoved, fLate), "Fitness · All Customers")
+    // Insurance by customer: the history on each record's date, inclusive boundaries, the open-ended assignment.
+    assert.deepEqual(shown("INSURANCE", c1.id), sorted(iLast, iOpen), "Insurance · c1: its last day before the move, and today's open assignment")
+    assert.deepEqual(shown("INSURANCE", c2.id), sorted(iC2), "Insurance · c2: only while the vehicle was with c2")
+    assert.deepEqual(shown("INSURANCE", NO_CUSTOMER), sorted(iNone), "Insurance · No customer: before the vehicle's first assignment")
+    // Fitness by customer, including the record a later back-dated transfer moved (the stored record is unchanged).
+    assert.deepEqual(shown("FITNESS", c1.id), sorted(fStart, fLate), "Fitness · c1: the first day, and the 25th after the back-dated return")
+    assert.deepEqual(shown("FITNESS", c2.id), sorted(fMoved), "Fitness · c2: from the transfer's first day")
+    assert.deepEqual(shown("FITNESS", NO_CUSTOMER), [], "Fitness · No customer: none")
+    assert.equal(all().find((x) => x.id === fLate.id)!.customerId, c2.id, "the stored record is never rewritten")
+    // Never today's customer: the vehicle is c1's now, yet c2's records stay c2's.
+    assert.equal((await api.vehicles.get(veh.id))!.assignedCustomerId, c1.id)
+    assert.ok(!shown("INSURANCE", c1.id).includes(iC2.id), "not the vehicle's current customer")
+    // Together with the other filters (AND): provider, dates, search, vehicle, validity.
+    assert.deepEqual(shown("INSURANCE", c1.id, { provider: textKey("United India") }), sorted(iLast), "with the provider")
+    assert.deepEqual(shown("INSURANCE", c1.id, { from: "2026-11-01", to: "2026-11-30" }), sorted(iOpen), "with the date range")
+    assert.deepEqual(shown("INSURANCE", c1.id, { search: veh.regNo.toLowerCase() }), sorted(iLast, iOpen), "with the search")
+    assert.deepEqual(shown("FITNESS", c2.id, { vehicleId: v1.id }), [], "with another vehicle: none")
+    assert.deepEqual(shown("INSURANCE", c2.id, { status: "ACTIVE" }), [], "with a validity status nothing has (status read from the row)")
+    // The same reading for Road Tax; the other sections keep their stored customer.
+    assert.deepEqual([...CUSTOMER_FILTER_SECTIONS], ["ROAD_TAX", "INSURANCE", "FITNESS"])
+    assert.equal(customerOfRecord({ section: "FINE", vehicleIds: [veh.id], date: "2026-10-20", customerId: "stored" }, on), "stored", "Fines: unchanged")
+    assert.equal(customerOfRecord({ section: "ROAD_TAX", vehicleIds: [veh.id], date: "2026-10-20", customerId: "stored" }, on), c2.id, "Road Tax: the history")
+    // Permissions unchanged: EMP 1 sees Fitness (and filters it) but never Insurance; the Employee has no Expense; the Owner both.
+    assert.deepEqual([expenseSectionAllowed("EMP1", "INSURANCE"), expenseSectionAllowed("EMP1", "FITNESS"), expenseSectionAllowed("EMPLOYEE", "FITNESS"), expenseSectionAllowed("OWNER", "INSURANCE")], [false, true, false, true])
+    setRole("EMP1")
+    const emp1 = await api.expenses.list()
+    assert.ok(!emp1.some((x) => [iNone, iLast, iC2, iOpen].some((i) => i.id === x.id)) && [fStart, fMoved, fLate].every((f) => emp1.some((x) => x.id === f.id)), "EMP 1: the Fitness records, no Insurance")
+    setRole("EMPLOYEE")
+    await assert.rejects(api.expenses.list(), /expense/i, "the Employee: no Expense at all")
+    setRole("OWNER")
+    assert.ok([...ids].every((id) => readCollection("expenses").some((x) => x.id === id)) && (await api.expenses.list()).filter((x) => ids.includes(x.id)).length === 7, "the Owner: both sections")
+    setRole("DEV")
+  }
+
   /* 10. Phase 2B on the browser backend: request ids, the broker-payment confirmation, the audit filter, resets keep Expense */
   {
     setRole("DEV")

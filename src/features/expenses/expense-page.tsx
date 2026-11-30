@@ -18,6 +18,7 @@ import { canEditMonth } from "@/domain/month-lock"
 import {
   BROKER_ENTRY_LABEL,
   brokerPayStatus,
+  customerOfRecord,
   EXPENSE_SECTIONS,
   expenseMatches,
   hasValidity,
@@ -79,9 +80,10 @@ export function ExpensePage({ section }: { section: ExpenseSection }) {
   const rows: Row[] = useMemo(
     () =>
       all.filter((x) => monthOf(x) === month).map((x) => {
-        // Road Tax → Customer Company (owner, 27 Nov 2026): the vehicle's customer on the transaction date, read from the
-        // assignment history now — so a later back-dated transfer is respected (the stored record isn't changed).
-        const customerId = section === "ROAD_TAX" && x.vehicleIds[0] ? d.customerOn(x.vehicleIds[0], x.date) : x.customerId
+        // Road Tax, Insurance, Fitness → the customer filter (owner, 27 Nov / 1 Dec 2026): the vehicle's customer on the
+        // transaction date, read from the assignment history now — so a later back-dated transfer is respected (the stored
+        // record isn't changed).
+        const customerId = customerOfRecord(x, d.customerOn)
         return {
         ...x,
         customerId,
@@ -326,6 +328,13 @@ export function ExpensePage({ section }: { section: ExpenseSection }) {
             </div>
           ) : (
             <FilterSelect value={f.vehicleId || ALL} onChange={set("vehicleId")} options={opts.vehicle} placeholder="Vehicle" allLabel="All vehicles" />
+          )}
+          {(section === "INSURANCE" || section === "FITNESS") && (
+            // Filter by Customer (owner, 1 Dec 2026): the customer master; a record matches when its vehicle was assigned to
+            // that customer on the record's date. "No customer" = no assignment that day.
+            <div className="w-full md:w-52" role="group" aria-label="Filter by Customer" title="Filter by Customer">
+              <CreatableSelect value={f.customer || ALL} onChange={set("customer")} options={[{ value: ALL, label: "All Customers" }, ...opts.customer]} placeholder="Filter by Customer" />
+            </div>
           )}
           {section !== "INSURANCE" && section !== "FITNESS" && section !== "FINE" && <FilterSelect value={f.company || ALL} onChange={set("company")} options={opts.company} placeholder="Company" allLabel={section === "ROAD_TAX" ? "All Companies" : "All companies"} />}
           {(section === "ROAD_TAX" || section === "FINE") && <FilterSelect value={f.taxType || ALL} onChange={set("taxType")} options={opts.taxType} placeholder={section === "FINE" ? "Fine type" : "Tax type"} allLabel={section === "FINE" ? "All fine types" : "All tax types"} />}

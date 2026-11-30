@@ -1,7 +1,7 @@
 "use client"
 
 import { useMemo } from "react"
-import { assignmentIndex, assignmentOn } from "@/domain/assignments"
+import { customerOnDate } from "@/domain/expenses"
 import { useCustomers, useDrivers, useExpenseMonthLocks, useExpenses, useMonthLocks, useSettings, useVehicleAssignments, useVehicles } from "@/lib/api/hooks"
 
 /** Everything the Expense pages read, with the vehicle master's names resolved (registration, type, customer on a date). */
@@ -19,7 +19,6 @@ export function useExpenseData() {
     const vehicle = new Map((vehicles.data ?? []).map((v) => [v.id, v]))
     const customer = new Map((customers.data ?? []).map((c) => [c.id, c]))
     const vehicleType = new Map((settings.data?.vehicleTypes ?? []).map((t) => [t.code, t.name]))
-    const idx = assignmentIndex(assignments.data ?? [])
     const regOf = (id: string) => vehicle.get(id)?.regNo ?? "Unknown vehicle"
     /** The central driver master (owner, 27 Nov 2026): a fine's driver is shown from here, so an edited name shows everywhere. */
     const driver = new Map((drivers.data ?? []).map((x) => [x.id, x]))
@@ -29,7 +28,7 @@ export function useExpenseData() {
     }
     const customerName = (id: string | null | undefined) => (id ? customer.get(id)?.shortName || customer.get(id)?.name || "—" : "")
     /** The vehicle's customer on `date` (a preview — the API stamps it on save). */
-    const customerOn = (vehicleId: string | undefined, date: string) => (vehicleId && date ? (assignmentOn(idx, vehicleId, date)?.customerId ?? null) : null)
+    const customerOn = customerOnDate(assignments.data ?? [])
     return {
       ready: !!(expenses.data && vehicles.data && customers.data && settings.data && assignments.data && locks.data && monthLocks.data && drivers.data),
       error: expenses.error ?? vehicles.error,
