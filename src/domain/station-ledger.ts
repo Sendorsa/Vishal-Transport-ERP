@@ -22,8 +22,45 @@ import { round2 } from "@/lib/format"
 
 export const STATION_PAYMENT_CATEGORY = "DIESEL_SETTLEMENT"
 
-interface Purchase {
+/**
+ * Fills summed per station, company and month — all the ledger reads of them (shared database: one grouped query,
+ * `diesel.stationMonths`, instead of every fill). `cash` = the cash fills' part of `amount`.
+ */
+export interface StationMonthRow {
+  vendorId: string
+  companyCode: string
+  month: string
+  amount: number
+  cash: number
+}
+
+/** The same sums from fills (the browser backend; check:erp-db compares them with the query). */
+export function stationMonthsOf(fills: { vendorId: string; companyCode: string; date: string; amount: number; paymentMode?: string }[]): StationMonthRow[] {
+  const rows = new Map<string, StationMonthRow>()
+  for (const e of fills) {
+    const k = `${e.vendorId}|${e.companyCode}|${e.date.slice(0, 7)}`
+    const r = rows.get(k) ?? { vendorId: e.vendorId, companyCode: e.companyCode, month: e.date.slice(0, 7), amount: 0, cash: 0 }
+    r.amount += e.amount
+    if (e.paymentMode === "CASH") r.cash += e.amount
+    rows.set(k, r)
+  }
+  return [...rows.values()].map((r) => ({ ...r, amount: round2(r.amount), cash: round2(r.cash) }))
+}
+
+/**
+ * The ledger's purchases from monthly sums: per station-month a credit part and a cash part, dated the 1st — the same
+ * month totals (Fuel Purchased, cash at pump) as every fill gives, so the same ledger.
+ */
+export function monthlyPurchases(rows: StationMonthRow[]): Purchase[] {
+  return rows.flatMap((r) => [
+    { vendorId: r.vendorId, companyCode: r.companyCode, date: `${r.month}-01`, amount: round2(r.amount - r.cash) },
+    ...(r.cash ? [{ vendorId: r.vendorId, companyCode: r.companyCode, date: `${r.month}-01`, amount: r.cash, paymentMode: "CASH" as const }] : []),
+  ])
+}
+
+export interface Purchase {
   id?: string
+  companyCode?: string
   vehicleId?: string
   billNo?: string
   createdAt?: string

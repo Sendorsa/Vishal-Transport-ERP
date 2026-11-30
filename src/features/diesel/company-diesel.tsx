@@ -31,7 +31,7 @@ import { AddVehicleDialog } from "./add-vehicle-dialog"
 import { EditAssignmentDialog, TransferVehicleDialog } from "./transfer-vehicle-dialog"
 import { IndustrialSection } from "./industrial-section"
 import { activeVehicleIds, assignmentIndex, handoverFrom, vehicleMatches } from "@/domain/assignments"
-import { CompanyLogo, DieselBreadcrumb, MonthSelect, dieselHref, kpiExplain, readLogoFile, useDieselIndex, useDieselMonth, useDieselMonthOptions, MonthLockControl } from "./parts"
+import { CompanyLogo, DieselBreadcrumb, MonthSelect, dieselHref, kpiExplain, readLogoFile, withPrevMonth, useDieselIndex, useDieselMonth, useDieselMonthOptions, MonthLockControl } from "./parts"
 
 /**
  * Customer page for the module's selected month:
@@ -40,9 +40,9 @@ import { CompanyLogo, DieselBreadcrumb, MonthSelect, dieselHref, kpiExplain, rea
  */
 export function CompanyDiesel({ slug }: { slug: string }) {
   const can = useCan()
-  const { idx, ds, isLoading } = useDieselIndex()
-  const months = useDieselMonthOptions(idx)
+  const months = useDieselMonthOptions()
   const [month, setMonth] = useDieselMonth(months)
+  const { idx, ds, isLoading } = useDieselIndex(withPrevMonth(month)) // the month and the one it's compared with
   const updateCustomer = useUpdateCustomer()
   const fileRef = useRef<HTMLInputElement>(null)
   const [adding, setAdding] = useState(false)
@@ -220,7 +220,7 @@ export function CompanyDiesel({ slug }: { slug: string }) {
 
         {group.customer && (
           <TabsContent value="industrial" forceMount className="mt-4 text-base data-[state=inactive]:hidden">
-            <IndustrialSection customer={group.customer} idx={idx} />
+            <IndustrialSection customer={group.customer} />
           </TabsContent>
         )}
 

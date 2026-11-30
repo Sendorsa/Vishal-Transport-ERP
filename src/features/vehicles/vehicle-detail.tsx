@@ -37,7 +37,7 @@ export function VehicleDetail({ id }: { id: string }) {
   const can = useCan()
   const [role] = useRole()
   const finance = can("finance", "view")
-  const { data: ds, isLoading } = useDataset()
+  const { data: ds, isLoading } = useDataset({ diesel: { vehicleId: id } }) // this vehicle's fills only
   const expenses = useExpenses()
   const [editing, setEditing] = useState(false)
   const [tab, setTab] = useState("overview")

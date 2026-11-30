@@ -19,7 +19,7 @@ import { deletionReasonError } from "@/domain/audit"
 import { CREDIT, financialChanges, isTyreWork, itemProblem, kmRun, lineAmounts, masterOptions, OFFICE_LABEL, referenceLabel, referenceNoun, sameBill, tdsProblem, TYRE_PAYMENT_TYPES, TYRE_TDS_PERCENT, tyreTdsSplit, tyreTotals } from "@/domain/tyre"
 import { Checkbox } from "@/components/ui/checkbox"
 import { Switch } from "@/components/ui/switch"
-import { useCreateTyreMaster, useDieselEntries, useSaveTyreInvoice } from "@/lib/api/hooks"
+import { useCreateTyreMaster, useDieselVehicle, useSaveTyreInvoice } from "@/lib/api/hooks"
 import { currentOdometer } from "@/domain/vehicle-summary"
 import { useCan, useRole } from "@/lib/app-state"
 import { formatDate, formatINR, formatNumber, round2, todayISO } from "@/lib/format"
@@ -128,7 +128,7 @@ function Form({ invoice, onClose, blocked }: { invoice?: TyreInvoice; onClose: (
   // The company comes from the vehicle's assignment on the invoice date — never typed.
   const vehicle = d.vehicles.find((v) => v.id === f.vehicleId)
   // Reference only, for typing a line's Opening / Closing KM: the vehicle's latest recorded odometer (never fills a field).
-  const fills = useDieselEntries()
+  const fills = useDieselVehicle(vehicle?.id) // that vehicle's fills only
   const odometer = vehicle ? currentOdometer(vehicle, fills.data ?? []) : null
   const customerId = d.customerOn(f.vehicleId, f.date)
   // No customer on the date: the invoice can still be recorded, but only as an explicit Office / No Customer choice.

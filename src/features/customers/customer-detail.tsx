@@ -24,7 +24,7 @@ import {
   type InvoiceView,
 } from "@/domain/analytics"
 import { customerVehicles, vehicleMatches, type CustomerVehicle } from "@/domain/assignments"
-import { monthKeysInRange, rangeForPreset } from "@/domain/periods"
+import { monthKeysInRange, monthsCovering, rangeForPreset } from "@/domain/periods"
 import { PRICING_MODELS } from "@/domain/pricing"
 import { RevenueTrendChart } from "@/features/analytics/charts"
 import { useDataset } from "@/lib/api/hooks"
@@ -37,7 +37,7 @@ import { CustomerForm } from "./customer-form"
 export function CustomerDetail({ id }: { id: string }) {
   const can = useCan()
   const finance = can("finance", "view")
-  const { data: all, isLoading } = useDataset()
+  const { data: all, isLoading } = useDataset({ diesel: { months: monthsCovering(rangeForPreset("fy_to_date")) } }) // profitability: the financial year to date
   const [editing, setEditing] = useState(false)
   const today = todayISO()
 
@@ -282,7 +282,7 @@ export function CustomerDetail({ id }: { id: string }) {
  * previously assigned. Searched by registration, name (a tanker's "JIO"), make / model / type.
  */
 function CustomerVehicles({ customerId }: { customerId: string }) {
-  const { data: ds } = useDataset({ allCompanies: true }) // a customer's vehicles can belong to either company
+  const { data: ds } = useDataset({ allCompanies: true, diesel: "none" }) // a customer's vehicles can belong to either company; no fill read
   const [q, setQ] = useState("")
   const query = useDeferredValue(q)
   const [show, setShow] = useState<"current" | "previous">("current")

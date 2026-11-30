@@ -52,9 +52,9 @@ const TABS = ["overview", "purchases", "payments", "stock"]
 export function AdBlueInventory() {
   const can = useCan()
   const [role] = useRole()
-  const { ds, idx } = useDieselIndex()
+  const { ds, idx } = useDieselIndex("none") // vehicles only: the AdBlue page reads no diesel fill
   // Monthly / Quarterly / Yearly / All Time — the same filter as Fuel Stations.
-  const period = usePeriod(idx)
+  const period = usePeriod()
   const month = period.mode === "month" ? period.periodMonths?.[0] : undefined
   const purchases = useAdBluePurchases()
   const entries = useAdBlueEntries()

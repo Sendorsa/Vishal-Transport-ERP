@@ -23,7 +23,7 @@ import { monthLabel } from "@/domain/diesel"
 import { stationCard, stationSummary, stationTransactions, type StationKind, type StationTxn } from "@/domain/fuel-stations"
 import { QUARTERS, inQuarter } from "@/domain/quarters"
 import { QuarterComparison } from "@/components/shared/quarter-comparison"
-import { balanceType, FUEL_TDS_PERCENT, isStationPayment, ledgerFor, tdsTakenOn, openingOf, stationPaymentHistory, stationLedger, tdsDate, tdsDue, tdsPaymentProblem, tdsSplit } from "@/domain/station-ledger"
+import { balanceType, FUEL_TDS_PERCENT, isStationPayment, ledgerFor, monthlyPurchases, tdsTakenOn, openingOf, stationPaymentHistory, stationLedger, tdsDate, tdsDue, tdsPaymentProblem, tdsSplit } from "@/domain/station-ledger"
 import { cn } from "@/lib/utils"
 import { format, parseISO } from "date-fns"
 import { useAddFuelStationPayment, useDeleteFuelStationPayment, useUpdateFuelStationPayment, useArchiveFuelStation, useCreateFuelStation, useFuelStations, useMonthLocks, useRecordStationTds, useSetStationOpeningBalance, useTankerLoads, useUpdateFuelStation } from "@/lib/api/hooks"
@@ -42,19 +42,24 @@ import { hasOwnerAuthority } from "@/lib/permissions"
  * and AdBlue entries, so a station created in either place appears in both. Every figure here is
  * derived from transaction history (src/domain/fuel-stations.ts).
  */
-function useStationData() {
-  const { ds, idx, isLoading } = useDieselIndex()
+function useStationData(period: ReturnType<typeof usePeriod>) {
+  // The period's fills (cards, transactions, cash at pump) — the year's for a quarter (its quarter comparison), every
+  // fill only for All time. The ledger reads the fills' monthly sums per station (stationMonths): its whole history.
+  const all = period.mode === "all"
+  const { ds, idx, isLoading } = useDieselIndex(all ? "all" : { months: period.mode === "quarter" ? Array.from({ length: 12 }, (_, i) => `${period.year}-${String(i + 1).padStart(2, "0")}`) : period.periodMonths! }, { stationMonths: !all })
   const stations = useFuelStations()
   const loads = useTankerLoads()
   const data = useMemo(() => {
     if (!ds || !idx || !stations.data || !loads.data) return null
     // Station purchases = vehicle fills at the pump + diesel loaded into the tanker there (credit).
     // AdBlue is inventory, and the Diesel Tanker itself is cargo, not a pump — neither is here.
-    const purchases = [...ds.diesel, ...loadsAsStationPurchases(loads.data, ds.tankers)] as typeof ds.diesel
+    const loadPurchases = loadsAsStationPurchases(loads.data, ds.tankers)
+    const purchases = [...ds.diesel, ...loadPurchases] as typeof ds.diesel
     const txnsOf = (id: string) => stationTransactions(id, purchases, [], idx.vehicles)
     // Month-by-month ledger carried through the current month (payments: all companies).
     const byId = new Map(stations.data.map((s) => [s.id, s]))
-    const ledgerOf = (id: string) => stationLedger(id, purchases, ds.payments, monthKey(todayISO()), openingOf(byId.get(id) ?? {}))
+    const ledgerPurchases = [...(ds.stationMonths ? monthlyPurchases(ds.stationMonths) : ds.diesel), ...loadPurchases]
+    const ledgerOf = (id: string) => stationLedger(id, ledgerPurchases, ds.payments, monthKey(todayISO()), openingOf(byId.get(id) ?? {}))
     return { ds, idx, stations: stations.data.filter((v) => !v.isTanker), txnsOf, ledgerOf }
   }, [ds, idx, stations.data, loads.data])
   return { data, isLoading: isLoading || stations.isLoading || loads.isLoading }
@@ -108,8 +113,8 @@ function CarriedFrom({ month, amount }: { month: string | null; amount: number }
 
 export function FuelStations() {
   const can = useCan()
-  const { data, isLoading } = useStationData()
-  const period = usePeriod(data?.idx ?? null)
+  const period = usePeriod()
+  const { data, isLoading } = useStationData(period)
   const archive = useArchiveFuelStation()
   const [adding, setAdding] = useState(false)
   const [editing, setEditing] = useState<FuelStation | null>(null)
@@ -395,8 +400,8 @@ function StationDialog({ station, onOpenChange }: { station?: FuelStation; onOpe
 
 export function FuelStationDetail({ id }: { id: string }) {
   const can = useCan()
-  const { data, isLoading } = useStationData()
-  const period = usePeriod(data?.idx ?? null)
+  const period = usePeriod()
+  const { data, isLoading } = useStationData(period)
   // Payment dialog: {} = add, { payment } = edit; forMonth = the "Paid against" month to suggest.
   const [paying, setPaying] = useState<{ payment?: Payment; forMonth?: string } | null>(null)
   const [deleting, setDeleting] = useState<Payment | null>(null)

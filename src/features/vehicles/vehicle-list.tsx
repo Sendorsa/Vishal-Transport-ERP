@@ -12,7 +12,7 @@ import { CompanyBadge, StatusBadge } from "@/components/shared/status-badge"
 import { FuelBadge } from "@/components/shared/fuel-badge"
 import { vehicleProfitability, type VehicleProfit } from "@/domain/analytics"
 import { expiryOf, vehicleDocuments, type ExpiryState } from "@/domain/compliance"
-import { rangeForPreset } from "@/domain/periods"
+import { monthsCovering, rangeForPreset } from "@/domain/periods"
 import { useDataset } from "@/lib/api/hooks"
 import { useCan, useCompanyScope } from "@/lib/app-state"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
@@ -35,7 +35,7 @@ export function VehicleList() {
   const can = useCan()
   const [scope] = useCompanyScope()
   const finance = can("finance", "view")
-  const { data: ds, isLoading } = useDataset()
+  const { data: ds, isLoading } = useDataset({ diesel: { months: monthsCovering(rangeForPreset("fy_to_date")) } }) // profitability: the financial year to date
   const [q, setQ] = useState("")
   const [type, setType] = useState(ALL)
   const [status, setStatus] = useState("ACTIVE")

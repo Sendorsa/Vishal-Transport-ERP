@@ -6,11 +6,13 @@
  */
 import { buildInvoice, type InvoiceDraftInput } from "@/domain/invoicing"
 import { calculateTripRevenue, fyLabel } from "@/domain/pricing"
-import { settlementIndex } from "@/domain/analytics"
+import { scopeDataset, settlementIndex, type Dataset } from "@/domain/analytics"
+import { PERIOD_OPTIONS, type PeriodPreset } from "@/domain/periods"
+import { dashboardFigures, dashboardSpan, reportFigures, reportSpan, withoutLogos } from "@/domain/report-figures"
 import { cleanLicenceNo, currentDriverIds, resolvedByEdit, withDriverAdded, withDriverRemoved } from "@/domain/compliance"
 import { adBlueNeighbours } from "@/domain/adblue"
 import { allocationProblem, industrialAmount, industrialProblem, sortedAllocations, type TankerAllocation } from "@/domain/industrial"
-import { odometerConflict } from "@/domain/diesel"
+import { dieselSummaryOf, isMonthKey, odometerConflict, previousOdometers, type DieselSummaryRow } from "@/domain/diesel"
 import { dayBefore, statusOn, withStatus } from "@/domain/status-history"
 import { withCompanyChange } from "@/domain/drivers"
 import { COMPANIES } from "@/lib/constants"
@@ -18,20 +20,21 @@ import { canEditMonth } from "@/domain/month-lock"
 import { ADBLUE_PAYMENT_MODES, CREDIT as AB_CREDIT, directPayable, ON_ACCOUNT, isPayableDirect, paidByPurchase, payableLabel, payablesOf, type Payable, paymentProblem as abPaymentProblem, purchaseValue, referenceNoun as abReferenceNoun, refKey, settledOf as abSettled, tdsProblem as abTdsProblem, tdsSplit as abTdsSplit, unallocated as abUnallocated, type PurchasePaymentType } from "@/domain/adblue-payments"
 import { adBlueTotals, isDirectAdBlue, NO_VENDOR_LABEL, adBlueShortfallMessage, stockDraws, valueInventory } from "@/domain/adblue-inventory"
 import { availabilityMessage, fillAmount, fitsTanker, isStockPool, isTankerFill, normReg, shortfallMessage, tankerAvailability, tankerOf, valueTankers, type TankerRecords } from "@/domain/tanker"
-import { STATION_PAYMENT_CATEGORY, isStationPayment, tdsDate, tdsPaymentProblem, tdsSplit, tdsTakenOn } from "@/domain/station-ledger"
+import { STATION_PAYMENT_CATEGORY, isStationPayment, stationMonthsOf, tdsDate, tdsPaymentProblem, tdsSplit, tdsTakenOn, type StationMonthRow } from "@/domain/station-ledger"
 import { currentActor, currentRole, customerScope } from "@/lib/identity"
 import { can, canAddBrokers, canChangeAdBluePurchases, canLockExpenseMonths, canManageAdBluePayments, canSetMonthLock, expenseSectionAllowed, hasHiddenExpenseSections, hasOwnerAuthority, isAdBlueProfile, type Resource } from "@/lib/permissions"
-import { buildEvent, deletionReasonError, editedIds, newestFirst, recordHistory, restorations, statusAction, unreviewedDeletions, type AuditInput } from "@/domain/audit"
+import { actorLabel, buildEvent, deletionReasonError, editedIds, matchesAudit, newestFirst, recordHistory, restorations, sinceLastReset, statusAction, unreviewedDeletions, type AuditFilter, type AuditInput } from "@/domain/audit"
 import { addMonths, format, parseISO } from "date-fns"
 import { cleanName, CREDIT, financialChanges, itemProblem, lineAmounts, masterKey, OFFICE_LABEL, paidByInvoice, paymentProblem, referenceNoun, settledOf, tdsProblem, TYRE_MASTER_LABEL, TYRE_PAYMENT_MODES, tyreTdsSplit, tyreTotals, unallocated, utrKey } from "@/domain/tyre"
 import { assignmentIndex, assignmentOn, correctedPeriods, handedOverBy, inferAssignments, isCalendarDate, movedRecords, resolveCustomers, startDateProblem, transferPeriods, type AssignmentPeriod, type AttributedRecords, type MovedRecord, type StartDateProblem } from "@/domain/assignments"
-import { formatDate, formatINR, formatNumber, round2, todayISO, formatLitres } from "@/lib/format"
-import { appendAuditEvent, appendAuditReviews, readAuditEvents, readAuditReviews, readCollection, readSettings, runInTransaction, writeCollection, writeSettings } from "@/lib/storage/local-store"
-import type { AdBlueEntry, AdBluePayment, AdBluePurchase, AdBlueVendor, AuditEvent, Broker, CompanyCode, Expense, ExpenseImportBatch, ExpenseImportItem, ExpenseMonthLock, ExpenseSection, Customer, DieselEntry, Driver, FuelStation, IndustrialSupply, Invoice, NewEntity, TyreInvoice, TyreInvoiceItem, TyreMaster, TyreMasterKind, TyrePayment, TyreTaxType, Payment, PaymentMode, Settings, Tanker, TankerAdjustment, TankerDispense, TankerLoad, TankerTransfer, Trip, Vehicle, VehicleAssignment } from "@/lib/types"
+import { endOfMonthISO, formatDate, formatINR, formatNumber, monthKey, round2, todayISO, formatLitres } from "@/lib/format"
+import { appendAuditEvent, appendAuditReviews, readAuditEvents, readAuditReviews, readCollection, readTargeted, readSettings, runInTransaction, writeCollection, writeSettings } from "@/lib/storage/local-store"
+import type { AdBlueEntry, AdBluePayment, AdBluePurchase, AdBlueVendor, AuditEvent, Broker, CompanyCode, CompanyScope, Expense, ExpenseImportBatch, ExpenseImportItem, ExpenseMonthLock, ExpenseSection, Customer, DieselEntry, Driver, FuelStation, IndustrialSupply, Invoice, NewEntity, TyreInvoice, TyreInvoiceItem, TyreMaster, TyreMasterKind, TyrePayment, TyreTaxType, Payment, PaymentMode, Settings, Tanker, TankerAdjustment, TankerDispense, TankerLoad, TankerTransfer, Trip, Vehicle, VehicleAssignment } from "@/lib/types"
 import { ensureSeeded, exportBackup, loadDemoData, loadEmptyWorkspace, parseBackup, restoreBackup, type BackupFile } from "./bootstrap"
 import { createLocalRepository, latency, newId, NotFoundError } from "./repository"
 import { ConflictError, pendingVersions, runWithVersions } from "@/lib/versions"
 import { NeedData, requestScope } from "@/lib/request-scope"
+import type { AuditSqlFilter, AuditSqlPage } from "@/lib/server/erp/tables"
 import { cleanWorkspace } from "@/lib/storage/seed"
 import { BROKER_ENTRY_LABEL, EXPENSE_SECTIONS, brokerOutstanding, descriptionOptions, entriesOf, expenseProblems, firstOverpayment, hasValidity, isMonthLocked, monthOf, textKey, type ExpenseInput } from "@/domain/expenses"
 
@@ -882,14 +885,70 @@ function assertDieselVehicle(v: Vehicle) {
  * Tanker-sourced fills as reports see them (answer 23): amount = litres × the rate recorded on the fill.
  * Only fills saved without a rate (rate 0, older records) are costed at the tanker's weighted average.
  */
-function tankerValued(list: DieselEntry[]): DieselEntry[] {
+/**
+ * `fills`: where the tanker fills come from — every fill (default), or only the tanker fills (shared database), which is
+ * all the costing reads (tankerMoves keeps tanker fills only), so the cost is the same.
+ */
+function tankerValued(list: DieselEntry[], fills?: () => DieselEntry[]): DieselEntry[] {
   if (!list.some((e) => isTankerFill(e) && !(e.rate > 0))) return list
-  const { costOf } = valueTankers(tankerRecords())
+  const { costOf } = valueTankers(tankerRecords(fills ? { fills: fills() } : {}))
   return list.map((e) => {
     if (!isTankerFill(e) || e.rate > 0) return e
     const amount = fillAmount(e, costOf)
     return { ...e, amount, rate: e.litres ? round2(amount / e.litres) : 0, averageCost: true }
   })
+}
+
+/** Every fill as reports read it: customer from the assignment on its date, tanker fills at cost. */
+const dieselReported = async () => tankerValued(resolved(await diesel.list()))
+
+/** Fills with their previous reading (KM Run), as `previousOdometers` gives it. */
+const withPrev = (list: DieselEntry[], prev: Map<string, number | null>) => list.map((e) => ({ ...e, prevOdometerKm: prev.get(e.id) ?? null }))
+
+/**
+ * Shared database: some fills (a month's, a vehicle's) reported as `list` reports them — each vehicle's reading before
+ * `before` for KM Run, the assignments covering `span` (all of them when absent) for the customer, the tanker fills for
+ * the cost (loaded only when a fill here needs it).
+ */
+function dieselSlice(fills: DieselEntry[], before: string, span?: { from: string; to: string }): DieselEntry[] {
+  const vehicleIds = [...new Set(fills.map((e) => e.vehicleId))].sort()
+  if (!vehicleIds.length) return []
+  const start = new Map(readTargeted<{ vehicleId: string; km: number | null }[]>("dieselStart", { before, vehicleIds }).map((r) => [r.vehicleId, r.km]))
+  const assignments = readTargeted<VehicleAssignment[]>("assignmentsOf", { vehicleIds, ...span })
+  const reported = tankerValued(resolveCustomers(fills, assignments), () => readTargeted<DieselEntry[]>("dieselRows", { tankerFills: true }))
+  return withPrev(reported, previousOdometers(fills, [], start))
+}
+
+/** The browser's query, validated: a known period preset and company scope. */
+function checkReportArgs(preset: unknown, scope: unknown): { p: PeriodPreset; s: CompanyScope } {
+  if (!PERIOD_OPTIONS.some((o) => o.value === preset)) throw new Error("Choose a valid period.")
+  if (scope !== "GROUP" && scope !== "VT" && scope !== "VTHPL") throw new Error("Choose a valid company.")
+  return { p: preset as PeriodPreset, s: scope }
+}
+
+/**
+ * The dataset the Dashboard and Reports read — the same lists `useDataset` gave the browser. Shared database: the fills
+ * of `span` only (as `listMonth` reports them: customer on the date, previous reading) and the station ledger's monthly
+ * sums for payables; "all" (and the browser backend) every fill.
+ */
+async function reportDataset(span: { from: string; to: string } | "all"): Promise<Dataset> {
+  const partial = !!requestScope() && span !== "all"
+  const diesel = partial ? dieselSlice(readTargeted<DieselEntry[]>("dieselRows", span), span.from, span) : await dieselReported()
+  return {
+    settings: await api.settings.get(),
+    customers: await api.customers.list(),
+    vehicles: await api.vehicles.list(),
+    drivers: await api.drivers.list(),
+    trips: await api.trips.list(),
+    diesel,
+    ...(partial ? { stationMonths: readTargeted<StationMonthRow[]>("stationMonths", null) } : {}),
+    invoices: await api.invoices.list(),
+    payments: await api.payments.list(),
+    assignments: await api.assignments.list(),
+    fuelStations: await api.fuelStations.list(),
+    tankerLoads: await api.tankerLoads.list(),
+    tankers: await api.tankers.list(),
+  }
 }
 
 /** Name required; registration unique among tankers (spaces / case ignored); capacity sensible. */
@@ -1265,6 +1324,31 @@ export interface AuditLogRow extends AuditEvent {
   restoredBy: AuditEvent | null
   /** Deletion events of a type the audit log can restore (eligibility is checked in full by checkRestore). */
   restorableType: boolean
+}
+
+/** One page of the Audit Log: the filters, plus where the page starts and its size (≤ 100). */
+export interface AuditPageQuery extends AuditSqlFilter {
+  offset?: number
+  limit?: number
+}
+export interface AuditPage {
+  rows: AuditLogRow[]
+  /** Events matching the filters, across every page. */
+  total: number
+  /** Every matching deletion still to review (ids only), across every page. */
+  toReview: string[]
+}
+
+/** The browser's query, validated (a trust boundary): known fields only, strings trimmed and bounded, a date as yyyy-mm-dd. */
+function cleanAuditQuery(raw: AuditPageQuery): { filter: AuditSqlFilter; offset: number; limit: number } {
+  const r = (raw ?? {}) as Record<string, unknown>
+  const s = (k: string) => (typeof r[k] === "string" && r[k].trim() ? (r[k] as string).trim().slice(0, 200) : undefined)
+  const d = (k: string) => (typeof r[k] === "string" && /^\d{4}-\d{2}-\d{2}$/.test(r[k]) && !Number.isNaN(Date.parse(r[k])) ? (r[k] as string) : undefined)
+  const n = (k: string, def: number, max: number) => (Number.isInteger(r[k]) ? Math.min(Math.max(r[k] as number, 0), max) : def)
+  const filter = Object.fromEntries(
+    Object.entries({ from: d("from"), to: d("to"), role: s("role"), user: s("user"), module: s("module"), action: s("action"), recordId: s("recordId"), q: s("q"), vehicleId: s("vehicleId"), needsReview: r.needsReview === true || undefined, sinceReset: r.sinceReset === true || undefined }).filter(([, v]) => v !== undefined)
+  ) as AuditSqlFilter
+  return { filter, offset: n("offset", 0, 1_000_000), limit: n("limit", 50, 100) }
 }
 
 /* ------------------------------------------------------------------ Writes with nested use */
@@ -1881,13 +1965,63 @@ export interface RestorePlan {
  * database the read policy has already removed them; this keeps the browser backend the same and is a second barrier.
  */
 function visibleEvents() {
+  return readAuditEvents().filter(eventVisible())
+}
+/** visibleEvents' test for one event (the targeted server reads apply it too). */
+function eventVisible() {
   const role = currentRole()
   const seesExpense = can(role, "expenses")
   // A role limited to some Expense sections (EMP 1, owner 28 Nov 2026) sees only those sections' events — never an
   // Insurance record, an Expense month lock or an import batch (its summary covers every section). = expense_event_ok.
-  const sectionOf = (e: AuditEvent) => EXPENSE_EVENT_SECTION[e.recordType] as ExpenseSection | undefined
+  const sectionOf = (e: Pick<AuditEvent, "recordType">) => EXPENSE_EVENT_SECTION[e.recordType] as ExpenseSection | undefined
   const limited = hasHiddenExpenseSections(role)
-  return readAuditEvents().filter((e) => e.module !== "Expense" || (seesExpense && (!limited || (!!sectionOf(e) && expenseSectionAllowed(role, sectionOf(e)!)))))
+  return (e: Pick<AuditEvent, "module" | "recordType">) => e.module !== "Expense" || (seesExpense && (!limited || (!!sectionOf(e) && expenseSectionAllowed(role, sectionOf(e)!))))
+}
+
+/**
+ * One page of the Audit Log (newest first) and the totals across all its pages. Shared database: one SQL query for the
+ * page (server/erp/tables.ts `auditPage`), then only that page's record ids are looked up — never the whole trail or
+ * any whole collection. Browser backend: the same filters (`matchesAudit`) on the local trail.
+ */
+function auditPage(raw: AuditPageQuery): AuditPage {
+  const { filter, offset, limit } = cleanAuditQuery(raw)
+  const visible = eventVisible()
+  const decorate = (e: AuditEvent, exists: (e: AuditEvent) => boolean | null, review: AuditLogRow["review"], restoredBy: AuditEvent | null): AuditLogRow => ({
+    ...e,
+    recordExists: exists(e),
+    review,
+    restoredBy,
+    restorableType: e.action === "DELETED" && !!RESTORABLE[e.recordType],
+  })
+  if (requestScope()) {
+    const page = readTargeted<AuditSqlPage>("auditPage", { filter, offset, limit })
+    const rows = page.rows.filter((r) => visible(r.event)) // RLS already removed them; a second barrier
+    const want: Record<string, string[]> = {}
+    for (const { event: e } of rows) if (RECORD_COLLECTION[e.recordType]) (want[RECORD_COLLECTION[e.recordType]] ??= []).push(e.recordId)
+    const found = Object.keys(want).length ? readTargeted<Record<string, string[]>>("recordIds", want) : {}
+    const sets = new Map(Object.entries(found).map(([k, ids]) => [k, new Set(ids)]))
+    const exists = (e: AuditEvent) => (RECORD_COLLECTION[e.recordType] ? !!sets.get(RECORD_COLLECTION[e.recordType])?.has(e.recordId) : null)
+    return { total: page.total, toReview: page.toReview, rows: rows.map((r) => decorate(r.event, exists, r.review && { at: r.review.at, actor: r.review.actor }, r.restoredBy)) }
+  }
+  const events = visibleEvents()
+  const reviews = new Map(readAuditReviews().map((r) => [r.eventId, { at: r.at, actor: r.actor }]))
+  const restored = restorations(events)
+  const toReview = (e: AuditEvent) => e.action === "DELETED" && !reviews.has(e.id) && !restored.has(e.id)
+  const matched = newestFirst(filter.sinceReset ? sinceLastReset(events) : events).filter(
+    (e) => matchesAudit(e, filter as AuditFilter) && (!filter.needsReview || toReview(e)) && (!filter.vehicleId || e.before?.vehicleId === filter.vehicleId)
+  )
+  const ids = new Map<string, Set<string>>()
+  const exists = (e: AuditEvent) => {
+    const key = RECORD_COLLECTION[e.recordType]
+    if (!key) return null
+    if (!ids.has(key)) ids.set(key, new Set(readCollection(key).map((r) => r.id)))
+    return ids.get(key)!.has(e.recordId)
+  }
+  return {
+    total: matched.length,
+    toReview: matched.filter(toReview).map((e) => e.id),
+    rows: matched.slice(offset, offset + limit).map((e) => decorate(e, exists, reviews.get(e.id) ?? null, restored.get(e.id) ?? null)),
+  }
 }
 
 /**
@@ -2555,7 +2689,56 @@ export const api = {
 
   diesel: {
     /** GET /api/diesel-entries — customerId = customer assigned to the vehicle on the entry date. */
-    list: async () => tankerValued(resolved(await diesel.list())),
+    list: async () => dieselReported(),
+    /**
+     * One month's fills as `list` reports them, each with its previous reading (`prevOdometerKm`: KM Run across the month
+     * boundary). Shared database: the month's rows, each vehicle's reading before it, the assignments overlapping it and —
+     * only when the month has a tanker fill to cost — the tanker history; never the whole Diesel table.
+     */
+    async listMonth(month: string): Promise<DieselEntry[]> {
+      if (!isMonthKey(String(month))) throw new Error("Choose a valid month.")
+      if (!requestScope()) {
+        const all = await dieselReported()
+        return withPrev(all.filter((e) => monthKey(e.date) === month), previousOdometers(all, readCollection("vehicles")))
+      }
+      const fills = readTargeted<DieselEntry[]>("dieselRows", { month })
+      return dieselSlice(fills, `${month}-01`, { from: `${month}-01`, to: endOfMonthISO(month) })
+    },
+    /** One vehicle's fills, all of them, as `listMonth` gives them (the vehicle pages, the entry dialog's odometer order). */
+    async listVehicle(vehicleId: string): Promise<DieselEntry[]> {
+      if (!requestScope()) {
+        const all = await dieselReported()
+        return withPrev(all.filter((e) => e.vehicleId === vehicleId), previousOdometers(all, readCollection("vehicles")))
+      }
+      return dieselSlice(readTargeted<DieselEntry[]>("dieselRows", { vehicleId: String(vehicleId) }), "0001-01-01")
+    },
+    /** Every tanker fill as `list` reports it (tanker stock and the Diesel Tankers page) — not the pump fills. */
+    async listTankerFills(): Promise<DieselEntry[]> {
+      if (!requestScope()) return (await dieselReported()).filter(isTankerFill)
+      const fills = readTargeted<DieselEntry[]>("dieselRows", { tankerFills: true })
+      const vehicleIds = [...new Set(fills.map((e) => e.vehicleId))].sort()
+      return tankerValued(resolveCustomers(fills, vehicleIds.length ? readTargeted<VehicleAssignment[]>("assignmentsOf", { vehicleIds }) : []), () => fills)
+    },
+    /** Months with fills and each customer's latest change (domain/diesel.ts `DieselSummaryRow`) — grouped figures only. */
+    async summary(): Promise<DieselSummaryRow[]> {
+      if (requestScope()) return readTargeted<DieselSummaryRow[]>("dieselSummary", null)
+      return dieselSummaryOf(await dieselReported())
+    },
+    /** Fills summed per station, company and month — the station ledger's input (Fuel Stations, payables). */
+    async stationMonths(): Promise<StationMonthRow[]> {
+      if (requestScope()) return readTargeted<StationMonthRow[]>("stationMonths", null)
+      return stationMonthsOf(await dieselReported())
+    },
+    /** Each fuel station's latest rate (the entry dialog's suggestion for a pump fill). */
+    async lastRates(): Promise<Record<string, number>> {
+      if (requestScope()) return Object.fromEntries(readTargeted<{ vendorId: string; rate: number }[]>("dieselLastRates", null).map((r) => [r.vendorId, r.rate]))
+      const latest = new Map<string, DieselEntry>()
+      for (const e of await dieselReported()) {
+        const cur = latest.get(e.vendorId)
+        if (!isTankerFill(e) && (!cur || e.date > cur.date)) latest.set(e.vendorId, e) // a tie keeps the first entered
+      }
+      return Object.fromEntries([...latest].map(([v, e]) => [v, e.rate]))
+    },
     get: diesel.get,
     remove: (id: string, reason: string) =>
       tx(async () => {
@@ -3841,6 +4024,26 @@ export const api = {
   },
 
   /**
+   * Dashboard and Reports figures, worked out where the data is (1 Dec 2026): the same functions the pages ran
+   * (domain/report-figures.ts) over the same lists, sent as figures only. Shared database: the fills are the period's
+   * (one date-range read) plus the station ledger's monthly sums — never the whole Diesel table — unless "All time".
+   */
+  reports: {
+    async dashboard(preset: PeriodPreset, scope: CompanyScope) {
+      await latency()
+      if (!can(currentRole(), "dashboard")) throw new Error("Your role can't open the dashboard.")
+      const { p, s } = checkReportArgs(preset, scope)
+      return withoutLogos(dashboardFigures(scopeDataset(await reportDataset(dashboardSpan(p)), s), p, todayISO()))
+    },
+    async figures(preset: PeriodPreset, scope: CompanyScope) {
+      await latency()
+      if (!can(currentRole(), "reports")) throw new Error("Your role can't open reports.")
+      const { p, s } = checkReportArgs(preset, scope)
+      return withoutLogos(reportFigures(scopeDataset(await reportDataset(reportSpan(p)), s), p, todayISO()))
+    },
+  },
+
+  /**
    * Audit trail — read-only; events are only ever appended by the writes above.
    * GET /api/audit-events (Owner and Dev), GET /api/audit-events?recordId=… and the edited-record list.
    */
@@ -3867,10 +4070,33 @@ export const api = {
         restorableType: e.action === "DELETED" && !!RESTORABLE[e.recordType],
       }))
     },
+    /**
+     * One page of the Audit Log and its totals (the screen: 50 per page). The full-trail `list` above stays for the
+     * checks; no screen calls it.
+     */
+    async page(query: AuditPageQuery): Promise<AuditPage> {
+      await latency()
+      if (!can(currentRole(), "audit")) throw new Error("Your role can't view the audit log.")
+      ensureSeeded()
+      return auditPage(query)
+    },
+    /** The Audit Log's filter lists: every user (actorLabel) and module in the trail this role sees. */
+    async options(): Promise<{ users: string[]; modules: string[] }> {
+      await latency()
+      if (!can(currentRole(), "audit")) throw new Error("Your role can't view the audit log.")
+      ensureSeeded()
+      const visible = eventVisible()
+      const rows = requestScope()
+        ? readTargeted<{ kind: "SESSION" | "SYSTEM"; name: string | null; role: AuditEvent["actor"]["role"]; module: string; recordType: string }[]>("auditActors", null).map((r) => ({ ...r, actor: { kind: r.kind, userId: null, name: r.name, role: r.role } }))
+        : visibleEvents()
+      const shown = rows.filter(visible)
+      return { users: [...new Set(shown.map((e) => actorLabel(e.actor)))].sort(), modules: [...new Set(shown.map((e) => e.module))].sort() }
+    },
     /** Deletion events the Owner hasn't reviewed yet (the Audit Log badge). Owner only. */
     async unreviewedDeletions() {
       await latency()
       if (!hasOwnerAuthority(currentRole())) throw new Error("Only the Owner or Dev can review deletions.")
+      if (requestScope()) return auditPage({ needsReview: true, limit: 0 }).total // a count, not the trail
       return unreviewedDeletions(visibleEvents(), readAuditReviews()).length
     },
     /**
@@ -3939,12 +4165,15 @@ export const api = {
       await latency()
       const role = currentRole()
       if (!can(role, "audit")) return [] // the AdBlue profiles see no audit history (owner, 11 Nov 2026)
-      return recordHistory(visibleEvents(), recordId).filter((e) => can(role, MODULE_RESOURCE[e.module] ?? "audit"))
+      const events = requestScope() ? readTargeted<AuditEvent[]>("auditHistory", String(recordId)).filter(eventVisible()) : recordHistory(visibleEvents(), recordId)
+      return events.filter((e) => can(role, MODULE_RESOURCE[e.module] ?? "audit"))
     },
     /** Ids of records with at least one edit — drives the "Edited" badge. */
     async editedIds() {
       await latency()
       if (!can(currentRole(), "audit")) return []
+      // Shared database: the edited record ids only (one query), never the trail with its snapshots.
+      if (requestScope()) return [...new Set(readTargeted<{ recordId: string; module: string; recordType: string }[]>("auditEdited", null).filter(eventVisible()).map((e) => e.recordId))]
       return [...editedIds(visibleEvents())] // an array: a Set doesn't survive JSON (shared backend)
     },
   },

@@ -8,7 +8,7 @@ import { FormModal } from "@/components/shared/form-modal"
 import { ReasonField } from "@/components/shared/audit"
 import { Field } from "@/components/shared/misc"
 import { SimpleSelect } from "@/components/shared/simple-select"
-import { useCreateDiesel, useCreateFuelStation, useDieselEntries, useFuelStations, useIndustrialSupplies, useTankerAdjustments, useTankerDispenses, useTankerLoads, useTankerTransfers, useTankers, useUpdateDiesel } from "@/lib/api/hooks"
+import { useCreateDiesel, useCreateFuelStation, useDieselLastRates, useDieselVehicle, useFuelStations, useTankerFills, useIndustrialSupplies, useTankerAdjustments, useTankerDispenses, useTankerLoads, useTankerTransfers, useTankers, useUpdateDiesel } from "@/lib/api/hooks"
 import { fillMileage, fillOrder, odometerConflict } from "@/domain/diesel"
 import { TANKER_SOURCE_ID, availabilityMessage, fitsTanker, isStockPool, tankerAvailability, tankerLabel, tankerOf } from "@/domain/tanker"
 import { CreatableSelect } from "@/components/shared/creatable-select"
@@ -45,7 +45,10 @@ export function AddDieselEntryDialog({
   entry?: DieselEntry
 }) {
   const stations = useFuelStations()
-  const entries = useDieselEntries()
+  // Not every fill: this vehicle's (odometer order), each pump's latest rate, and the tanker fills (stock).
+  const ownFills = useDieselVehicle(vehicle.id)
+  const rates = useDieselLastRates()
+  const tankerFills = useTankerFills()
   const create = useCreateDiesel()
   const update = useUpdateDiesel()
   const createPump = useCreateFuelStation()
@@ -71,18 +74,15 @@ export function AddDieselEntryDialog({
   const set = (k: keyof typeof f) => (v: string) => setF((s) => ({ ...s, [k]: v }))
 
   const vehicleFills = useMemo(
-    () => (entries.data ?? []).filter((e) => e.vehicleId === vehicle.id && e.id !== entry?.id).sort(fillOrder),
-    [entries.data, vehicle.id, entry?.id]
+    () => (ownFills.data ?? []).filter((e) => e.id !== entry?.id).sort(fillOrder),
+    [ownFills.data, entry?.id]
   )
   // The reading as typed — blank stays blank (null), never a substitute such as the vehicle's last known km.
   const odo = f.odometerKm.trim() === "" ? null : Number(f.odometerKm)
   // Previous fill = latest fill before this one in (date, odometer) order — same rule the KPIs use.
   const lastFill = [...vehicleFills].reverse().find((e) => e.odometerKm !== null && (e.date < f.date || (e.date === f.date && e.odometerKm <= (odo ?? Infinity))))
   const lastOdo = lastFill?.odometerKm ?? null
-  const lastRate = useMemo(
-    () => (entries.data ?? []).filter((e) => e.vendorId === f.vendorId).sort((a, b) => b.date.localeCompare(a.date))[0]?.rate,
-    [entries.data, f.vendorId]
-  )
+  const lastRate = rates.data?.[f.vendorId] // the pump's latest fill; a tanker fill uses the rate typed on it
   const litres = Number(f.litres)
   // Diesel source (owner, 31 Oct 2026): a direct petrol-pump fill, or one of the company tankers (JIO / Office / Mini).
   // A tanker fill is an internal stock movement: it takes litres out of that tanker and is never a purchase — the
@@ -106,8 +106,8 @@ export function AddDieselEntryDialog({
   // Stock available to this fill ON ITS DATE — the same rule the API checks on save (tankerAvailability): a load
   // dated after the fill doesn't count, and later fills that already need the diesel are kept covered.
   const records = useMemo(
-    () => ({ loads: loads.data ?? [], fills: entries.data ?? [], external: external.data ?? [], transfers: transfers.data ?? [], adjustments: adjustments.data ?? [], industrial: industrial.data ?? [] }),
-    [loads.data, entries.data, external.data, transfers.data, adjustments.data, industrial.data]
+    () => ({ loads: loads.data ?? [], fills: tankerFills.data ?? [], external: external.data ?? [], transfers: transfers.data ?? [], adjustments: adjustments.data ?? [], industrial: industrial.data ?? [] }),
+    [loads.data, tankerFills.data, external.data, transfers.data, adjustments.data, industrial.data]
   )
   const cargo = useMemo(
     () => (tankerId && /^\d{4}-\d{2}-\d{2}$/.test(f.date) ? tankerAvailability(records, { id: entry?.id ?? "new", date: f.date, createdAt: entry?.createdAt ?? openedAt, tankerId }) : null),

@@ -94,7 +94,14 @@ async function main() {
   assert.equal((await api.audit.history(entry.id)).length, 5) // diesel: employees can see diesel records
   setRole("OWNER")
   // Append-only: the audit API has no way to change or delete an event.
-  assert.deepEqual(Object.keys(api.audit).sort(), ["checkRestore", "editedIds", "history", "list", "markReviewed", "restoreDeleted", "unreviewedDeletions"])
+  assert.deepEqual(Object.keys(api.audit).sort(), ["checkRestore", "editedIds", "history", "list", "markReviewed", "options", "page", "restoreDeleted", "unreviewedDeletions"])
+  // The Audit Log screen's paged read (browser backend) gives the same events as the full list, 50 at a time.
+  {
+    const full = await api.audit.list()
+    const pages = [0, 1, 2].map((i) => api.audit.page({ offset: i * 2, limit: 2 }))
+    assert.deepEqual((await Promise.all(pages)).flatMap((p) => p.rows.map((e) => e.id)), full.slice(0, 6).map((e) => e.id))
+    assert.equal((await api.audit.page({})).total, full.length)
+  }
 
   // 9. Archive and restore.
   await api.vehicles.archive(vehicle.id)

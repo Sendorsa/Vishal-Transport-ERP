@@ -504,9 +504,10 @@ async function main() {
       for (const read of [() => uiApi.audit.list(), () => uiApi.audit.history("x"), () => uiApi.diesel.get("x"), () => uiApi.admin.exportBackup(), () => uiApi.audit.checkRestore("x")])
         await assert.rejects(read(), PreviewReadBlockedError, `${r}: off-list read refused`)
       // Every read on the profile's list works in preview (no screen of the profile fails to load).
+      const readArgs: Record<string, unknown[]> = { "diesel.listMonth": [todayISO().slice(0, 7)], "diesel.listVehicle": ["veh_none"] } // the Diesel month / vehicle reads take one
       for (const m of PROFILE_METHODS.filter((m) => isReadMethod(m.split(".")[0], m.split(".")[1]))) {
         const [ns, fn] = m.split(".")
-        await (uiApi as unknown as Record<string, Record<string, (...a: unknown[]) => Promise<unknown>>>)[ns][fn]()
+        await (uiApi as unknown as Record<string, Record<string, (...a: unknown[]) => Promise<unknown>>>)[ns][fn](...(readArgs[m] ?? []))
       }
       // Writes the real profile may make are blocked in preview too (UI guard): AdBlue entries and purchases.
       assert.throws(() => uiApi.adblue.create({} as never), PreviewWriteBlockedError)

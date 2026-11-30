@@ -3,7 +3,6 @@
 import { AdBlueDashboardCards } from "@/features/adblue/adblue-inventory"
 import { useMemo, useState } from "react"
 import Link from "next/link"
-import { differenceInCalendarDays, parseISO, subDays } from "date-fns"
 import {
   AlertTriangle,
   Bus,
@@ -21,27 +20,12 @@ import { ChartCard } from "@/components/shared/chart-card"
 import { Money, PageSkeleton, PeriodSelect } from "@/components/shared/misc"
 import { PageHeader } from "@/components/shared/page-header"
 import { StatsCard } from "@/components/shared/stats-card"
-import {
-  customerProfitability,
-  dieselInRange,
-  dieselLitresInRange,
-  expensesInRange,
-  invoiceViews,
-  monthlySeries,
-  payablesTotal,
-  receivablesTotal,
-  revenueInRange,
-  unbilledTrips,
-  vehicleProfitability,
-} from "@/domain/analytics"
-import { monthKeysInRange, PERIOD_OPTIONS, rangeForPreset, type DateRange, type PeriodPreset } from "@/domain/periods"
-import { useDataset } from "@/lib/api/hooks"
-import { buildDieselIndex } from "@/domain/diesel"
-import { fuelWise, vehiclesByFuel } from "@/domain/expenditure"
+import { PERIOD_OPTIONS, type PeriodPreset } from "@/domain/periods"
+import { useDashboardFigures, useVehicles } from "@/lib/api/hooks"
 import { FuelTypeRows } from "@/features/diesel/fuel-type-summary"
 import { DocumentAlertsCard } from "@/features/vehicles/document-alerts"
 import { useCan, useCompanyScope } from "@/lib/app-state"
-import { formatINR, formatDateLong, formatNumber, formatPercent, toISODate, todayDate, todayISO } from "@/lib/format"
+import { formatINR, formatDateLong, formatNumber, formatPercent, todayISO } from "@/lib/format"
 import {
   CustomerProfitChart,
   DieselTrendChart,
@@ -50,82 +34,17 @@ import {
   VehicleProfitChart,
 } from "@/features/analytics/charts"
 
-function previousRange(r: DateRange): DateRange | null {
-  if (r.from <= "2000-01-01") return null
-  const days = differenceInCalendarDays(parseISO(r.to), parseISO(r.from)) + 1
-  const to = subDays(parseISO(r.from), 1)
-  return { from: toISODate(subDays(to, days - 1)), to: toISODate(to) }
-}
-
-const pct = (cur: number, prev: number) => (prev ? ((cur - prev) / Math.abs(prev)) * 100 : null)
-
 export function DashboardView() {
   const [period, setPeriod] = useState<PeriodPreset>("last_month")
-  const { data: ds, isLoading } = useDataset()
   const [scope] = useCompanyScope()
   const can = useCan()
   const finance = can("finance", "view")
+  // Worked out on the server (domain/report-figures.ts): only the figures come to the browser.
+  const { data: m, isLoading } = useDashboardFigures(period, scope)
+  // The document alerts card: the company's vehicles (as scopeDataset scopes them).
+  const allVehicles = useVehicles().data
+  const vehicles = useMemo(() => (allVehicles ?? []).filter((v) => scope === "GROUP" || v.companyCode === scope), [allVehicles, scope])
   const today = todayISO()
-
-  const m = useMemo(() => {
-    if (!ds) return null
-    const range = rangeForPreset(period)
-    const prev = previousRange(range)
-    const trendRange = rangeForPreset("last_6_months")
-    const earliest = ds.trips.reduce((min, t) => (t.date < min ? t.date : min), today)
-    const views = invoiceViews(ds, today)
-    const revenue = revenueInRange(ds, range)
-    const expenses = expensesInRange(ds, range)
-    const diesel = dieselInRange(ds, range)
-    const litres = dieselLitresInRange(ds, range)
-    // Fuel by type (owner, 12 Nov 2026): the period's fills split by their vehicle's fuel, each fuel's figures from its
-    // own fills (fuelWise); the fuel types shown = the active fleet's and the fills'. The same fills as "Fuel cost".
-    const fleet = vehiclesByFuel(ds.vehicles.filter((v) => v.status === "ACTIVE" || v.status === "MAINTENANCE"))
-    const fuels = fuelWise(
-      buildDieselIndex(ds),
-      ds.diesel.filter((e) => e.date >= range.from && e.date <= range.to),
-      (["DIESEL", "PETROL", "EV"] as const).filter((f) => fleet[f] > 0)
-    )
-    const prevRevenue = prev ? revenueInRange(ds, prev) : 0
-    const prevExpenses = prev ? expensesInRange(ds, prev) : 0
-    const prevDiesel = prev ? dieselInRange(ds, prev) : 0
-    const overdue = views.filter((v) => v.paymentStatus === "OVERDUE")
-    const unbilled = unbilledTrips(ds)
-    const activeVehicles = ds.vehicles.filter((v) => v.status === "ACTIVE")
-    const recentCustomers = new Set(ds.trips.filter((t) => t.date >= toISODate(subDays(todayDate(), 30))).map((t) => t.customerId))
-    return {
-      range,
-      revenue,
-      expenses,
-      profit: revenue - expenses,
-      prevProfit: prevRevenue - prevExpenses,
-      diesel,
-      litres,
-      fuels,
-      fleet,
-      deltas: {
-        revenue: prev ? pct(revenue, prevRevenue) : null,
-        expenses: prev ? pct(expenses, prevExpenses) : null,
-        diesel: prev ? pct(diesel, prevDiesel) : null,
-      },
-      receivables: receivablesTotal(views),
-      overdueAmount: overdue.reduce((s, v) => s + v.outstanding, 0),
-      overdue: overdue.sort((a, b) => b.outstanding - a.outstanding),
-      payables: payablesTotal(ds),
-      activeVehicles: activeVehicles.length,
-      workshop: ds.vehicles.filter((v) => v.status === "MAINTENANCE").length,
-      totalVehicles: ds.vehicles.length,
-      activeCustomers: ds.customers.filter((c) => c.status === "ACTIVE").length,
-      recentCustomers: recentCustomers.size,
-      series: monthlySeries(ds, monthKeysInRange(trendRange, 6, earliest)),
-      customerProfit: customerProfitability(ds, range, views),
-      vehicleProfit: vehicleProfitability(ds, range),
-      unbilledCount: unbilled.length,
-      unbilledValue: unbilled.reduce((s, t) => s + t.revenue, 0),
-      tripsInRange: ds.trips.filter((t) => t.status === "COMPLETED" && t.date >= range.from && t.date <= range.to),
-      customers: new Map(ds.customers.map((c) => [c.id, c])),
-    }
-  }, [ds, period, today])
 
   if (isLoading || !m) return <PageSkeleton />
 
@@ -235,7 +154,7 @@ export function DashboardView() {
                     <li key={inv.id}>
                       <Link href={`/invoices/${inv.id}`} className="flex items-center justify-between gap-2 px-4 py-2 text-sm hover:bg-muted/50">
                         <div className="min-w-0">
-                          <div className="truncate font-medium">{m.customers.get(inv.customerId)?.name}</div>
+                          <div className="truncate font-medium">{m.customerNames[inv.customerId]}</div>
                           <div className="text-xs text-muted-foreground">
                             {inv.invoiceNo} · {inv.daysOverdue} days overdue
                           </div>
@@ -250,7 +169,7 @@ export function DashboardView() {
           </Card>
         )}
 
-        <DocumentAlertsCard vehicles={ds!.vehicles} today={today} limit={6} />
+        <DocumentAlertsCard vehicles={vehicles} today={today} limit={6} />
 
         <Card size="sm" className="gap-2">
           <CardHeader>

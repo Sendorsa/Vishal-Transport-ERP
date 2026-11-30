@@ -12,12 +12,13 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import {
   buildDieselIndex,
   dieselMonths,
+  prevMonthKey,
   pickMonth,
   monthLabel,
   type DieselGroup,
   type DieselStats,
 } from "@/domain/diesel"
-import { useAdBlueEntries, useDataset, useMonthLock, useSetMonthLock } from "@/lib/api/hooks"
+import { useAdBlueEntries, useDataset, useDieselSummary, useMonthLock, useSetMonthLock, useTrips, useVehicleAssignments, type DieselScope } from "@/lib/api/hooks"
 import { useCurrentMonth } from "@/lib/app-state"
 import { isTankerFill } from "@/domain/tanker"
 import type { DieselEntry } from "@/lib/types"
@@ -26,12 +27,18 @@ export { useMonthLock }
 import { formatINR, formatDate, monthKey, todayISO } from "@/lib/format"
 import { cn } from "@/lib/utils"
 
-/** Full dataset (all customers, never split by VT / VTHPL) + diesel index, memoised. */
-export function useDieselIndex() {
-  const { data: ds, isLoading } = useDataset({ allCompanies: true })
+/**
+ * Dataset (all customers, never split by VT / VTHPL) + diesel index, memoised. `diesel`: which fills to load — the
+ * Diesel pages load their months (or one vehicle); ledgers and reports every fill (default).
+ */
+export function useDieselIndex(diesel: DieselScope = "all", opts?: { stationMonths?: boolean }) {
+  const { data: ds, isLoading } = useDataset({ allCompanies: true, diesel, stationMonths: opts?.stationMonths })
   const idx = useMemo(() => (ds ? buildDieselIndex(ds) : null), [ds])
   return { ds, idx, isLoading }
 }
+
+/** The months a monthly Diesel page shows: the month and the one before it (comparisons). */
+export const withPrevMonth = (month: string): DieselScope => ({ months: [month, prevMonthKey(month)] })
 
 /** A fill's payment: Credit / Cash at a pump; "From tanker" for tanker fills (stock already bought — nothing owed). */
 export function FillPaymentBadge({ entry }: { entry: Pick<DieselEntry, "vendorId" | "paymentMode"> }) {
@@ -193,16 +200,22 @@ export function useSyncDieselMonth(month: string) {
   }, [month])
 }
 
-/** Month options for the module: all months with data + the current month, newest first. */
-/** Months with diesel or AdBlue entries (plus the current month), newest first. */
-export function useDieselMonthOptions(idx: ReturnType<typeof buildDieselIndex> | null) {
+/**
+ * Months with diesel, trip or AdBlue entries (plus the current month), newest first — the same months the full Diesel
+ * index gives (dieselMonths), from the fills' summary instead of every fill.
+ */
+export function useDieselMonthOptions() {
+  const summary = useDieselSummary()
+  const trips = useTrips()
+  const assignments = useVehicleAssignments()
   const adblue = useAdBlueEntries()
   return useMemo(() => {
-    if (!idx) return []
+    if (!summary.data || !trips.data || !assignments.data) return []
+    const idx = buildDieselIndex({ diesel: [], dieselSummary: summary.data, trips: trips.data, assignments: assignments.data, vehicles: [], drivers: [], customers: [] } as never)
     const current = monthKey(todayISO())
     const ab = (adblue.data ?? []).map((e) => e.date.slice(0, 7)).filter((m) => m <= current)
     return [...new Set([...dieselMonths(idx, todayISO()), ...ab])].sort().reverse()
-  }, [idx, adblue.data])
+  }, [summary.data, trips.data, assignments.data, adblue.data])
 }
 
 /* ------------------------------------------------------------------ Month selector */

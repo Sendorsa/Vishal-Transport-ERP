@@ -29,7 +29,7 @@ import { inDieselScope } from "@/domain/adblue"
 import { cn, matchesSearch } from "@/lib/utils"
 import { formatINR, formatNumber, todayISO } from "@/lib/format"
 import { AddCustomerDialog } from "./add-customer-dialog"
-import { ChangeChip, CompanyLogo, MonthLockControl, MonthSelect, dieselHref, useDieselIndex, useDieselMonth, useDieselMonthOptions } from "./parts"
+import { ChangeChip, CompanyLogo, MonthLockControl, MonthSelect, dieselHref, withPrevMonth, useDieselIndex, useDieselMonth, useDieselMonthOptions } from "./parts"
 
 type SortKey = "spend" | "change" | "name"
 
@@ -52,9 +52,9 @@ const SORTS: Record<SortKey, { label: string; fn: (a: CustomerCard, b: CustomerC
 export function DieselOverview() {
   const can = useCan()
   const [role] = useRole()
-  const { ds, idx, isLoading } = useDieselIndex()
-  const months = useDieselMonthOptions(idx)
+  const months = useDieselMonthOptions()
   const [month, setMonth] = useDieselMonth(months)
+  const { ds, idx, isLoading } = useDieselIndex(withPrevMonth(month)) // the month and the one it's compared with
   const today = todayISO()
   const [sort, setSort] = useState<SortKey>("spend")
   const [q, setQ] = useState("")

@@ -15,7 +15,8 @@
 import { AsyncLocalStorage } from "node:async_hooks"
 import { registerScopeGetter, NeedData, type RequestIdentity, type RequestScope } from "@/lib/request-scope"
 import type { AuditEvent, AuditReview, CollectionKey, Settings } from "@/lib/types"
-import { applyDeletes, applyUpserts, insertEvents, insertReviews, loadAudit, loadSettings, SPECS, WRITE_ORDER, writeSettings, type LoadCtx, type Sql } from "./tables"
+import { TARGETED_KEY } from "@/lib/storage/local-store"
+import { applyDeletes, applyUpserts, insertEvents, insertReviews, loadAudit, loadSettings, SPECS, targetedRead, WRITE_ORDER, writeSettings, type LoadCtx, type Sql } from "./tables"
 
 const als = new AsyncLocalStorage<RequestScope>()
 registerScopeGetter(() => als.getStore())
@@ -45,6 +46,10 @@ async function begin(sql: Sql, identity: RequestIdentity, write: boolean) {
 }
 
 async function load(sql: Sql, key: string, ctx: LoadCtx): Promise<unknown> {
+  if (key.startsWith(TARGETED_KEY)) {
+    const [name, params] = JSON.parse(key.slice(TARGETED_KEY.length)) as [string, unknown]
+    return targetedRead(sql, name, params)
+  }
   if (key === SETTINGS) return loadSettings(sql)
   if (key === EVENTS || key === REVIEWS) {
     const a = await loadAudit(sql)
@@ -67,8 +72,9 @@ export async function runInDatabase<T>(transact: Transact, identity: RequestIden
     const ctx: LoadCtx = { extras: new Map() }
     const loaded = new Map<string, unknown>()
     for (let attempt = 0; ; attempt++) {
-      // A fresh in-memory copy for every run (a re-run never sees the previous run's half-done changes).
-      const cache = new Map<string, unknown>([...loaded].map(([k, v]) => [k, structuredClone(v)]))
+      // Writes: a fresh in-memory copy for every run (a re-run never sees the previous run's half-done changes).
+      // Reads change nothing, so every run shares what was loaded — as the browser backend shares its parsed cache.
+      const cache = new Map<string, unknown>(write ? [...loaded].map(([k, v]) => [k, structuredClone(v)]) : loaded)
       // The versions too: a run that advanced them (advanceVersion) and then needed data must not leak into the re-run.
       const scope: RequestScope = { identity, cache, written: new Set(), expected: { ...expected }, newEvents: [], newReviews: [], customerIds }
       try {
@@ -77,10 +83,21 @@ export async function runInDatabase<T>(transact: Transact, identity: RequestIden
         return result
       } catch (e) {
         if (!(e instanceof NeedData) || attempt > 40) throw e
-        loaded.set(e.key, await load(sql, e.key, ctx))
+        const value = await load(sql, e.key, ctx)
+        // Development and the checks: a read that changed loaded data in place would fail here instead of leaking
+        // into its own re-run. (Production skips the walk; the checks run every read path through it.)
+        loaded.set(e.key, !write && process.env.NODE_ENV !== "production" ? deepFreeze(value) : value)
       }
     }
   })
+}
+
+function deepFreeze<T>(v: T): T {
+  if (v && typeof v === "object" && !Object.isFrozen(v)) {
+    Object.freeze(v)
+    for (const x of Object.values(v)) deepFreeze(x)
+  }
+  return v
 }
 
 async function persist(sql: Sql, scope: RequestScope, loaded: Map<string, unknown>, ctx: LoadCtx) {

@@ -12,7 +12,7 @@ import { fyMonths, fyName, fyStartYear, inFY } from "@/domain/financial-year"
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { monthLabel, shortMonthLabel, type DieselStats } from "@/domain/diesel"
 import { buildMaster, last12Months, litresByFuelType, type CustomerRow, type Fluid, type MasterInput, type VehicleRow, type VendorRow } from "@/domain/fuel-master"
-import { useAdBlueEntries, useAdBluePurchases } from "@/lib/api/hooks"
+import { useAdBlueEntries, useAdBluePurchases, useDieselSummary, type DieselScope } from "@/lib/api/hooks"
 import { vendorAnalytics } from "@/domain/adblue-inventory"
 import { QUARTER_MONTHS, QUARTERS, inQuarter, quarterLabel, quarterMonths, quarterOf, type Quarter } from "@/domain/quarters"
 import { QuarterComparison } from "@/components/shared/quarter-comparison"
@@ -40,9 +40,10 @@ const qty = (n: number) => (n ? formatNumber(n, 2) : "—")
 const cpk = (s: { costPerKm: number | null }) => (s.costPerKm ? formatINR(s.costPerKm) : "—")
 const kmpl = (s: DieselStats) => s.kmpl ?? "—"
 
-function useMasterInput(): { input: MasterInput | null; isLoading: boolean; can: ReturnType<typeof useCan> } {
+/** `months`: the months the sheet reads (its period, and the Monthly Master's 12-month trend) — never every fill. */
+function useMasterInput(months: string[]): { input: MasterInput | null; isLoading: boolean; can: ReturnType<typeof useCan> } {
   const can = useCan()
-  const { ds, idx, isLoading } = useDieselIndex()
+  const { ds, idx, isLoading } = useDieselIndex({ months } satisfies DieselScope)
   const adblue = useAdBlueEntries()
   const input = useMemo(
     () =>
@@ -58,6 +59,15 @@ function useMasterInput(): { input: MasterInput | null; isLoading: boolean; can:
     [ds, idx, adblue.data]
   )
   return { input, isLoading: isLoading || adblue.isLoading, can }
+}
+
+const yearMonths = (year: string) => Array.from({ length: 12 }, (_, i) => `${year}-${String(i + 1).padStart(2, "0")}`)
+
+/** Dates the year lists come from: today, a day of every month with fills (the summary) and every AdBlue entry. */
+function useYearDates() {
+  const summary = useDieselSummary()
+  const adblue = useAdBlueEntries()
+  return useMemo(() => [todayISO(), ...(summary.data ?? []).map((r) => `${r.month}-01`), ...(adblue.data ?? []).map((e) => e.date)], [summary.data, adblue.data])
 }
 
 /** "{Consumable} (L)" and "{Consumable} Spend" columns for every non-diesel consumable. */
@@ -261,11 +271,10 @@ function Section({ title, children }: { title: string; children: React.ReactNode
 /* ------------------------------------------------------------------ Monthly Master */
 
 export function MonthlyMaster() {
-  const { input, isLoading, can } = useMasterInput()
-  const purchases = useAdBluePurchases()
-  const { idx } = useDieselIndex()
-  const months = useDieselMonthOptions(idx)
+  const months = useDieselMonthOptions()
   const [month, setMonth] = useDieselMonth(months)
+  const { input, isLoading, can } = useMasterInput(last12Months(month)) // the month is the trend's last
+  const purchases = useAdBluePurchases()
 
   const d = useMemo(() => {
     if (!input || !month) return null
@@ -329,14 +338,12 @@ export function MonthlyMaster() {
 /* ------------------------------------------------------------------ Yearly Master */
 
 export function YearlyMaster() {
-  const { input, isLoading, can } = useMasterInput()
-  const { idx } = useDieselIndex()
-  const months = useDieselMonthOptions(idx)
+  const months = useDieselMonthOptions()
   const [globalMonth] = useDieselMonth(months)
   // Calendar year (Jan–Dec) or financial year (Apr–Mar, src/domain/financial-year.ts) — the same entries and formulas.
   const [basis, setBasis] = useState<"calendar" | "fy">("calendar")
   const [picked, setPicked] = useState<string | null>(null)
-  const dates = useMemo(() => [todayISO(), ...(input?.diesel ?? []).map((e) => e.date), ...(input?.adblue ?? []).map((e) => e.date)], [input])
+  const dates = useYearDates()
   const years = useMemo(
     () => [...new Set(dates.map((d) => (basis === "fy" ? String(fyStartYear(d)) : d.slice(0, 4))))].sort().reverse(),
     [dates, basis]
@@ -344,15 +351,16 @@ export function YearlyMaster() {
   const anchor = globalMonth ?? todayISO()
   const fallback = basis === "fy" ? String(fyStartYear(anchor)) : anchor.slice(0, 4)
   const year = picked && years.includes(picked) ? picked : years.includes(fallback) ? fallback : years[0]
+  const monthsOf = basis === "fy" ? fyMonths(Number(year)) : yearMonths(year)
+  const { input, isLoading, can } = useMasterInput(monthsOf)
 
   const d = useMemo(() => {
     if (!input || !year) return null
-    const monthsOf = basis === "fy" ? fyMonths(Number(year)) : Array.from({ length: 12 }, (_, i) => `${year}-${String(i + 1).padStart(2, "0")}`)
     const scope = basis === "fy" ? inFY(Number(year)) : inPeriod(year)
     const m = buildMaster(input, scope)
     const byMonth = monthsOf.map((mk) => ({ month: mk, m: buildMaster(input, inPeriod(mk)) }))
     return { m, byMonth, fuels: fuelsIn(input, scope) }
-  }, [input, year, basis])
+  }, [input, year, basis, monthsOf])
 
   if (!can("diesel")) return <NoAccess what="diesel" />
   if (isLoading || !d) return <PageSkeleton />
@@ -423,17 +431,14 @@ export function YearlyMaster() {
  * month table below shows the quarter reconciling with its three months.
  */
 export function QuarterlyMaster() {
-  const { input, isLoading, can } = useMasterInput()
-  const { idx } = useDieselIndex()
-  const months = useDieselMonthOptions(idx)
+  const months = useDieselMonthOptions()
   const [globalMonth] = useDieselMonth(months)
-  const years = useMemo(
-    () => [...new Set([todayISO().slice(0, 4), ...(input?.diesel ?? []).map((e) => e.date.slice(0, 4)), ...(input?.adblue ?? []).map((e) => e.date.slice(0, 4))])].sort().reverse(),
-    [input]
-  )
+  const dates = useYearDates()
+  const years = useMemo(() => [...new Set(dates.map((d) => d.slice(0, 4)))].sort().reverse(), [dates])
   const [picked, setPicked] = useState<{ year?: string; q?: Quarter }>({})
   const year = picked.year ?? (globalMonth ? globalMonth.slice(0, 4) : years[0])
   const q = picked.q ?? quarterOf(globalMonth || todayISO())
+  const { input, isLoading, can } = useMasterInput(yearMonths(year)) // every quarter of the year (the comparison)
 
   const d = useMemo(() => {
     if (!input || !year) return null

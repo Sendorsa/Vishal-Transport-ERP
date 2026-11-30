@@ -17,7 +17,7 @@ import { isAdBlueProfile } from "@/lib/permissions"
 import { readCollection } from "@/lib/storage/local-store"
 import type { Customer, IndustrialSupply, DieselEntry, Driver, FuelStation, Role, Vehicle, VehicleAssignment } from "@/lib/types"
 
-type Shape = "as-is" | "empty" | "zero" | "stations" | "customers" | "vehicles" | "drivers" | "assignments" | "diesel" | "industrial"
+type Shape = "as-is" | "empty" | "zero" | "stations" | "customers" | "vehicles" | "drivers" | "assignments" | "diesel" | "diesel-rows" | "industrial"
 
 const METHODS: Record<string, Shape> = {
   // Shared, not customer data: settings, month locks, tankers, the one AdBlue stock pool and its purchase history.
@@ -39,6 +39,11 @@ const METHODS: Record<string, Shape> = {
   "drivers.list": "drivers",
   "assignments.list": "assignments",
   "diesel.list": "diesel",
+  // The Diesel pages' month / vehicle reads (30 Nov 2026): each fill already carries its previous reading, worked out
+  // among every fill of the vehicle — only the customers are limited here. The summary: its rows of those customers.
+  "diesel.listMonth": "diesel-rows",
+  "diesel.listVehicle": "diesel-rows",
+  "diesel.summary": "diesel-rows",
   // Industrial Diesel Supply (12 Nov 2026): part of Diesel, read-only — the same customers as Diesel. No write method.
   "industrialSupplies.list": "industrial",
   // The shared Diesel screens also ask for these; nothing of them is shown to these roles.
@@ -100,6 +105,8 @@ function reshape(shape: Shape, result: unknown, scope: ReadonlySet<string> | nul
       return (result as Customer[]).filter((c) => mine(c.id))
     case "industrial":
       return (result as IndustrialSupply[]).filter((x) => mine(x.customerId))
+    case "diesel-rows":
+      return (result as { customerId: string | null }[]).filter((x) => mine(x.customerId))
     case "assignments":
       return (result as VehicleAssignment[]).filter((a) => mine(a.customerId))
     case "vehicles": {

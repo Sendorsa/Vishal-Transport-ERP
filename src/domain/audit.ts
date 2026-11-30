@@ -210,7 +210,7 @@ export function actorLabel(a: AuditActor) {
   return a.role ? `${roleLabel(a.role)} (unverified session)` : "Unknown (not signed in)"
 }
 
-const FIELD_LABEL: Record<string, string> = {
+export const FIELD_LABEL: Record<string, string> = {
   date: "Date",
   vehicleId: "Vehicle",
   customerId: "Customer",

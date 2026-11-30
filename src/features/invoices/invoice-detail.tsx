@@ -21,7 +21,7 @@ import { PaymentModal } from "@/features/payments/payment-modal"
 
 export function InvoiceDetail({ id }: { id: string }) {
   const can = useCan()
-  const { data: ds, isLoading } = useDataset()
+  const { data: ds, isLoading } = useDataset({ diesel: "none" }) // reads no diesel fill
   const action = useInvoiceAction()
   const [receipt, setReceipt] = useState(false)
   const [confirmCancel, setConfirmCancel] = useState(false)
