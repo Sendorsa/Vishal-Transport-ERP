@@ -114,6 +114,15 @@ export const canBypassMonthLock = (role: Role) => role === "OWNER" || role === "
 const HIDDEN_EXPENSE_SECTIONS: Partial<Record<Role, readonly ExpenseSection[]>> = { EMP1: ["INSURANCE"] }
 /** May this role work with this Expense section at all (then within its `expenses` actions)? */
 export const expenseSectionAllowed = (role: Role, section: ExpenseSection) => can(role, "expenses") && !(HIDDEN_EXPENSE_SECTIONS[role] ?? []).includes(section)
+
+/**
+ * Operations → Customers pages (owner, 1 Dec 2026): Dev, the Owner and EMP 1 — the sidebar, the route gate and the pages.
+ * Not the Employee: it keeps its `customers` permission (owner, 5 Nov 2026), which other modules use — the Diesel
+ * customer cards and Add Customer, trips, invoices — but the Customers pages themselves are closed to it. A page rule
+ * only: no permission and no API method changes (create / edit as before; customers are never deleted).
+ */
+export const CUSTOMERS_PAGE_ROLES: readonly Role[] = ["DEV", "OWNER", "EMP1"]
+export const customersPageAllowed = (role: Role | null | undefined) => !!role && CUSTOMERS_PAGE_ROLES.includes(role) && can(role, "customers")
 /**
  * Adding a broker to the Broker Charges list (configuration shared by every entry): Dev and the Owner — never EMP 1,
  * although it adds entries (owner, 28 Nov 2026). The database: "Add brokers" also needs is_owner() / is_dev().

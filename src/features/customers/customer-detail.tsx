@@ -29,7 +29,8 @@ import { monthKeysInRange, monthsCovering, rangeForPreset } from "@/domain/perio
 import { PRICING_MODELS } from "@/domain/pricing"
 import { RevenueTrendChart } from "@/features/analytics/charts"
 import { useDataset } from "@/lib/api/hooks"
-import { useCan } from "@/lib/app-state"
+import { useCan, useRole } from "@/lib/app-state"
+import { customersPageAllowed } from "@/lib/permissions"
 import { businessUnitLabel } from "@/lib/constants"
 import { formatINR, formatDate, formatNumber, formatPercent, todayISO } from "@/lib/format"
 import type { Trip } from "@/lib/types"
@@ -37,6 +38,7 @@ import { CustomerForm } from "./customer-form"
 
 export function CustomerDetail({ id }: { id: string }) {
   const can = useCan()
+  const [role] = useRole()
   const finance = can("finance", "view")
   const { data: all, isLoading } = useDataset({ diesel: { months: monthsCovering(rangeForPreset("fy_to_date")) } }) // profitability: the financial year to date
   const [editing, setEditing] = useState(false)
@@ -67,7 +69,7 @@ export function CustomerDetail({ id }: { id: string }) {
     return { customer, views, profit, trips, series, byVehicle, vehicles: new Map(ds.vehicles.map((v) => [v.id, v])), drivers: new Map(ds.drivers.map((x) => [x.id, x])) }
   }, [all, id, today])
 
-  if (!can("customers")) return <NoAccess what="customers" />
+  if (!customersPageAllowed(role)) return <NoAccess what="customers" /> // Dev, the Owner and EMP 1 (1 Dec 2026); also a previewed role
   if (isLoading || !d) return <PageSkeleton />
   if (!d.customer) return <EmptyState icon={Users} title="Customer not found" action={<Button asChild variant="outline"><Link href="/customers">Back to customers</Link></Button>} />
 

@@ -110,13 +110,18 @@ for (const s of [OUT, ACTIVE, NOT_APPROVED, DISABLED, INVITED, UNCONFIGURED])
     const s: AuthState = { ...ACTIVE, role }
     assert.equal(to("/", s), LANDING)
     for (const r of routes.filter((r) => r !== "/" && r !== "/login")) {
-      const allowed = !expense.includes(r) || opens(role, r)
+      // Operations → Customers (owner, 1 Dec 2026): Dev, the Owner and EMP 1 — never the Employee.
+      const customersPage = r === "/customers" || r.startsWith("/customers/")
+      const allowed = customersPage ? role !== "EMPLOYEE" : !expense.includes(r) || opens(role, r)
       assert.equal(to(r, s), allowed ? "allow" : LANDING, `${role}: ${r} ${allowed ? "allowed" : "→ Fuel Stations"}`)
       assert.equal(to(`${r}?from=2026-11-01`, s), allowed ? "allow" : LANDING, `${role}: ${r} with a query string`)
     }
     for (const r of ["/expenses", "/expenses/road-tax", "/road-tax/x", "/fines/../fines", "/expenses/../broker-charges", "/insurance/x"]) assert.equal(to(r, s), opens(role, r) ? "allow" : LANDING, `${role}: ${r}`)
     for (const r of ["/expenses-report", "/finesse", "/road-taxes", "/fitness-report"]) assert.equal(to(r, s), "allow", `${role}: ${r} — only the Expense pages are gated, not look-alike paths`)
+    for (const r of ["/customers", "/customers/new", "/customers/cus_1", "/customers/../customers"]) assert.equal(to(r, s), role === "EMPLOYEE" ? LANDING : "allow", `${role}: ${r}`)
+    assert.equal(to("/customers-report", s), "allow", `${role}: only the Customers pages are gated, not a look-alike path`)
   }
+  assert.ok(["/customers", "/customers/new", "/customers/x1"].every((r) => routes.includes(r)), "the three Customers pages exist")
   for (const role of ["TATA_ADBLUE", "ADBLUE"] as const) for (const r of expense) assert.equal(to(r, { ...ACTIVE, role }), "/adblue", `${role}: ${r} refused`)
 }
 

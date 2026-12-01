@@ -21,7 +21,7 @@ import {
   Users,
   type LucideIcon,
 } from "lucide-react"
-import { can, expenseSectionAllowed, isAdBlueProfile, type Resource } from "@/lib/permissions"
+import { can, customersPageAllowed, expenseSectionAllowed, isAdBlueProfile, type Resource } from "@/lib/permissions"
 import type { ExpenseSection, Role } from "@/lib/types"
 
 /**
@@ -48,7 +48,7 @@ export interface NavItem {
 
 export const NAV_ITEMS: NavItem[] = [
   { title: "Dashboard", href: "/dashboard", icon: LayoutDashboard, resource: "dashboard", group: "Overview", mobile: true },
-  { title: "Customers", href: "/customers", icon: Users, resource: "customers", group: "Operations" },
+  { title: "Customers", href: "/customers", icon: Users, resource: "customers", group: "Operations", tab: false },
   { title: "Vehicles", href: "/vehicles", icon: Bus, resource: "vehicles", group: "Operations", tab: false },
   // Drivers (owner, 27 Nov 2026): the central driver master — with the vehicles permission, like Vehicles.
   { title: "Drivers", href: "/drivers", icon: IdCard, resource: "vehicles", group: "Operations", tab: false },
@@ -79,7 +79,8 @@ export const NAV_ITEMS: NavItem[] = [
  * Sidebar visibility only — not a permission (owner, 4 Nov 2026). Dev sees every item its role can use, unchanged.
  * The Owner and the Employee see only the Fuel and Tyre Data sections and the Audit Log (Settings and every other
  * section hidden; Tyre Data added 17 Nov 2026, Expense 25 Nov 2026) — plus Operations → Vehicles (21 Nov 2026) and Drivers (27 Nov 2026) for both, and, for the Owner
- * only, Finance → Payments (owner, 18 Nov 2026); the Audit Log needs the `audit` permission (`navFor`); Settings needs
+ * only, Finance → Payments (owner, 18 Nov 2026); Operations → Customers for the Owner and EMP 1, never the Employee (owner,
+ * 1 Dec 2026: `customersPageAllowed`; under More on phones, `tab: false`); the Audit Log needs the `audit` permission (`navFor`); Settings needs
  * `settings`, which the Employee doesn't have. Hidden modules keep their routes, permissions and API access
  * (src/lib/permissions.ts).
  */
@@ -87,7 +88,7 @@ export const showInNav = (role: Role, item: NavItem) =>
   (!item.expenseSection || expenseSectionAllowed(role, item.expenseSection)) &&
   (isAdBlueProfile(role)
     ? PROFILE_NAV.includes(item.href)
-    : role === "DEV" || item.group === "Fuel" || item.group === "Tyre Data" || item.group === "Expense" || item.href === "/audit" || item.href === "/vehicles" || item.href === "/drivers" || (role === "OWNER" && OWNER_EXTRA_NAV.includes(item.href)))
+    : role === "DEV" || item.group === "Fuel" || item.group === "Tyre Data" || item.group === "Expense" || item.href === "/audit" || item.href === "/vehicles" || item.href === "/drivers" || (role === "OWNER" && OWNER_EXTRA_NAV.includes(item.href)) || (item.href === "/customers" && customersPageAllowed(role)))
 
 /** Finance pages the Owner sees in the sidebar besides Fuel / Tyre Data / Audit Log (owner, 18 Nov 2026): Payments only. */
 const OWNER_EXTRA_NAV = ["/payments"]

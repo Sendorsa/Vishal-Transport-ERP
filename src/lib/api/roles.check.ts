@@ -93,22 +93,47 @@ async function main() {
   assert.deepEqual(shown("DEV"), NAV_ITEMS.map((i) => i.title))
   // Finance → Payments for the Owner (owner, 18 Nov 2026) — Invoices and Reports stay hidden; the Employee unchanged.
   // Operations → Vehicles for the Owner and the Employee (21 Nov 2026) — Customers and Trips stay hidden.
-  assert.deepEqual(shown("OWNER"), ["Vehicles", "Drivers", ...fuel, "Tyre", ...expense, "Payments", "Audit Log"], "OWNER sidebar: Operations → Vehicles + Drivers + Fuel + Tyre Data + Expense (all five, 28 Nov 2026) + Finance → Payments + Audit Log; no Settings, no other item")
-  assert.deepEqual(shown("OWNER"), ["Vehicles", "Drivers", "Fuel Stations", "Diesel", "Diesel Tankers", "AdBlue", "Tyre", "Road Tax", "Insurance", "Fitness", "Fines", "Broker Charges", "Payments", "Audit Log"])
+  assert.deepEqual(shown("OWNER"), ["Customers", "Vehicles", "Drivers", ...fuel, "Tyre", ...expense, "Payments", "Audit Log"], "OWNER sidebar: Operations → Vehicles + Drivers + Fuel + Tyre Data + Expense (all five, 28 Nov 2026) + Finance → Payments + Audit Log; no Settings, no other item")
+  assert.deepEqual(shown("OWNER"), ["Customers", "Vehicles", "Drivers", "Fuel Stations", "Diesel", "Diesel Tankers", "AdBlue", "Tyre", "Road Tax", "Insurance", "Fitness", "Fines", "Broker Charges", "Payments", "Audit Log"])
   assert.ok(!shown("OWNER").includes("Invoices") && !shown("OWNER").includes("Reports"), "the Owner's other Finance pages stay out of the sidebar")
   assert.ok(!shown("EMPLOYEE").includes("Payments"), "the Employee's sidebar has no Payments")
   assert.deepEqual(expense, ["Road Tax", "Insurance", "Fitness", "Fines", "Broker Charges"], "Expense: five sections, in order")
   assert.deepEqual(shown("DEV").filter((t) => expense.includes(t)), expense, "DEV sees all five Expense sections")
   assert.deepEqual(shown("EMPLOYEE"), ["Vehicles", "Drivers", ...fuel, "Tyre", "Audit Log"], "EMPLOYEE sidebar: Operations → Vehicles + Drivers + Fuel + Tyre Data + Audit Log (read-only); no Expense (Dev only), no Settings, no other section")
   assert.deepEqual(shown("EMPLOYEE"), ["Vehicles", "Drivers", "Fuel Stations", "Diesel", "Diesel Tankers", "AdBlue", "Tyre", "Audit Log"])
-  assert.deepEqual(shown("EMP1"), ["Vehicles", "Drivers", "Fuel Stations", "Diesel", "Diesel Tankers", "AdBlue", "Tyre", "Road Tax", "Fitness", "Fines", "Broker Charges", "Audit Log"], "EMP1 sidebar: the Employee's + four Expense sections, never Insurance")
+  assert.deepEqual(shown("EMP1"), ["Customers", "Vehicles", "Drivers", "Fuel Stations", "Diesel", "Diesel Tankers", "AdBlue", "Tyre", "Road Tax", "Fitness", "Fines", "Broker Charges", "Audit Log"], "EMP1 sidebar: the Employee's + four Expense sections, never Insurance")
   const { unreleasedPageAllowed } = await import("@/lib/auth/gate")
   assert.deepEqual(["/road-tax", "/insurance", "/insurance/x", "/fitness", "/fines", "/broker-charges"].map((p) => unreleasedPageAllowed("EMP1", p)), [true, false, false, true, true, true], "EMP1 pages: Insurance refused by the gate")
   assert.deepEqual(["/road-tax", "/insurance"].map((p) => [unreleasedPageAllowed("EMPLOYEE", p), unreleasedPageAllowed("DEV", p)]), [[false, true], [false, true]], "the Employee and Dev unchanged")
   assert.ok(["/road-tax", "/insurance", "/fitness", "/fines", "/broker-charges", "/expenses/road-tax"].every((p) => unreleasedPageAllowed("OWNER", p)), "the Owner opens every Expense page directly")
   for (const role of ["TATA_ADBLUE", "ADBLUE"] as const) assert.ok(["/road-tax", "/insurance"].every((p) => !unreleasedPageAllowed(role, p)), `${role}: no Expense page`)
-  for (const role of ["OWNER", "EMPLOYEE"] as const) {
-    assert.ok(!shown(role).includes("Customers") && !shown(role).includes("Trips"), `${role}: the other Operations items stay out of the sidebar`)
+  for (const role of ["OWNER", "EMPLOYEE", "EMP1"] as const) assert.ok(!shown(role).includes("Trips"), `${role}: Trips stays out of the sidebar`)
+  // Operations → Customers (owner, 1 Dec 2026): Dev, the Owner and EMP 1 — the sidebar, the page gate, the pages. Never
+  // the Employee, which keeps its `customers` permission for the other modules (Diesel's customer cards, trips, invoices).
+  {
+    const { customersPageAllowed } = await import("@/lib/permissions")
+    const { unreleasedPageAllowed: pageOpen } = await import("@/lib/auth/gate")
+    const nav = await import("@/components/layout/nav")
+    const mobileTabsOf = (r: "OWNER" | "EMP1") => nav.mobileTabs(r).map((t) => t.title)
+    const navForOf = (r: "OWNER" | "EMP1") => nav.navFor(r).map((t) => t.title)
+    const roles = ["DEV", "OWNER", "EMP1", "EMPLOYEE", "TATA_ADBLUE", "ADBLUE"] as const
+    assert.deepEqual(roles.map((r) => customersPageAllowed(r)), [true, true, true, false, false, false], "Customers pages: Dev, the Owner, EMP 1")
+    assert.deepEqual(roles.map((r) => shown(r).includes("Customers")), [true, true, true, false, false, false], "…in the sidebar")
+    assert.deepEqual(roles.map((r) => pageOpen(r, "/customers/cus_1")), [true, true, true, false, false, false], "…through the page gate")
+    // No permission changed: view / create / edit as before (customers are archived, never deleted — no delete path).
+    assert.deepEqual(roles.map((r) => (["view", "create", "edit", "delete"] as const).map((a) => can(r, "customers", a))), [[true, true, true, true], [true, true, true, true], [true, true, true, false], [true, true, true, false], [false, false, false, false], [false, false, false, false]], "customers permissions unchanged")
+    assert.ok(!("remove" in api.customers), "no delete method for customers")
+    // Phones: Customers sits under More, never in a tab slot (the Owner's and EMP 1's four tabs are unchanged).
+    for (const r of ["OWNER", "EMP1"] as const) assert.ok(!mobileTabsOf(r).includes("Customers") && navForOf(r).includes("Customers"), `${r}: Customers under More`)
+    // The API: customer data loads for Dev, the Owner and EMP 1 (and the Employee, whose other modules read it);
+    // a role without the permission is still refused a customer write (the AdBlue profiles' sweep below covers the rest).
+    for (const r of ["DEV", "OWNER", "EMP1", "EMPLOYEE"] as const) {
+      setRole(r)
+      assert.ok((await api.customers.list()).length > 0, `${r}: customers.list`)
+    }
+    setRole("ADBLUE")
+    await assert.rejects(api.customers.create({ name: "Not allowed" } as never), /can't/i, "ADBLUE: no customer write")
+    setRole("OWNER")
   }
   // Showing Vehicles changes no permission: the Employee keeps view / create / edit and still deletes nothing.
   assert.deepEqual((["view", "create", "edit", "delete"] as const).map((a) => can("EMPLOYEE", "vehicles", a)), [true, true, true, false], "EMPLOYEE vehicles permissions unchanged")

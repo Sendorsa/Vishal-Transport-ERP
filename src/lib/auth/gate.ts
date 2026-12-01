@@ -3,7 +3,7 @@
  * pre-created account is ACTIVE. One pure function so the proxy's decisions are testable (gate.check.ts).
  * `src/proxy.ts` applies it to every page request before anything renders.
  */
-import { can, expenseSectionAllowed } from "@/lib/permissions"
+import { can, customersPageAllowed, expenseSectionAllowed } from "@/lib/permissions"
 import type { Role } from "@/lib/types"
 
 export type AccountStatus = "INVITED" | "ACTIVE" | "DISABLED"
@@ -28,8 +28,8 @@ export const landingFor = (role: Role | null | undefined) => (role === "TATA_ADB
  * other path (and any other role here) is refused. /api/* is not a page: the API enforces its own method list.
  */
 /**
- * Pages of modules still unreleased (permissions.ts UNRELEASED) and the permission each needs: Expense is Dev only
- * (owner, 25 Nov 2026). Any other role is sent to its landing page before the page renders.
+ * Pages open to some roles only, and who: the unreleased modules (permissions.ts UNRELEASED — Expense, 25 Nov 2026) and
+ * Operations → Customers (1 Dec 2026). Any other role is sent to its landing page before the page renders.
  */
 // The five Expense pages sit at the top level (owner, 26 Nov 2026: /road-tax … /broker-charges); "/expenses" stays gated
 // as the old prefix (next.config.ts redirects its five pages to the new URLs).
@@ -41,6 +41,8 @@ const UNRELEASED_PAGES: [string, (role: Role) => boolean][] = [
   ["/fines", (r) => expenseSectionAllowed(r, "FINE")],
   ["/broker-charges", (r) => expenseSectionAllowed(r, "BROKER")],
   ["/expenses", (r) => can(r, "expenses")],
+  // Operations → Customers (owner, 1 Dec 2026): Dev, the Owner and EMP 1 — never the Employee (permissions.ts customersPageAllowed).
+  ["/customers", customersPageAllowed],
 ]
 export const unreleasedPageAllowed = (role: Role | null | undefined, pathname: string) =>
   UNRELEASED_PAGES.every(([prefix, allowed]) => !(pathname === prefix || pathname.startsWith(`${prefix}/`)) || (!!role && allowed(role)))

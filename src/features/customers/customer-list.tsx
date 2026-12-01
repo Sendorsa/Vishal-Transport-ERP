@@ -13,13 +13,15 @@ import { customerProfitability, invoiceViews, type CustomerProfit } from "@/doma
 import { monthsCovering, rangeForPreset } from "@/domain/periods"
 import { PRICING_MODELS } from "@/domain/pricing"
 import { useDataset } from "@/lib/api/hooks"
-import { useCan, useCompanyScope } from "@/lib/app-state"
+import { useCan, useCompanyScope, useRole } from "@/lib/app-state"
+import { customersPageAllowed } from "@/lib/permissions"
 import { BUSINESS_UNITS, businessUnitLabel } from "@/lib/constants"
 import { formatNumber, formatPercent, todayISO } from "@/lib/format"
 import { cn, matchesSearch } from "@/lib/utils"
 
 export function CustomerList() {
   const can = useCan()
+  const [role] = useRole()
   const [scope] = useCompanyScope()
   const { data: ds, isLoading } = useDataset({ diesel: { months: monthsCovering(rangeForPreset("fy_to_date")) } }) // profitability: the financial year to date
   const [q, setQ] = useState("")
@@ -43,7 +45,7 @@ export function CustomerList() {
     })
   }, [rows, q, unit, status, company])
 
-  if (!can("customers")) return <NoAccess what="customers" />
+  if (!customersPageAllowed(role)) return <NoAccess what="customers" /> // Dev, the Owner and EMP 1 (1 Dec 2026); also a previewed role
 
   const columns: Column<CustomerProfit>[] = [
     {
