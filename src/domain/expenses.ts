@@ -288,10 +288,16 @@ export const expenseMonthOptions = (records: Pick<Expense, "date">[], current: s
  *                 entry up to then — bills and opening balances add, payments subtract);
  *                 Road Tax / Insurance / Fitness: null (each entry is a payment, nothing is owed).
  */
+/**
+ * A record's expense: its amount — Broker Charges: a bill's (CHARGE) only; a payment settles bills already counted and an
+ * opening balance was owed before, so neither is a new expense. One rule for the month summary and the customer sheet.
+ */
+export const expenseAmountOf = (x: Pick<Expense, "section" | "entryType" | "amount">) => (x.section !== "BROKER" || x.entryType === "CHARGE" ? x.amount : 0)
+
 export function monthSummary(section: ExpenseSection, records: Expense[], month: string) {
   const inMonth = records.filter((x) => x.section === section && monthOf(x) === month)
   // Broker: the bills (a payment settles bills already counted; an opening balance was owed before).
-  const expense = inMonth.reduce((t, x) => t + (section !== "BROKER" || x.entryType === "CHARGE" ? x.amount : 0), 0)
+  const expense = inMonth.reduce((t, x) => t + expenseAmountOf(x), 0)
   const end = monthEnd(month)
   const outstanding =
     section === "FINE"

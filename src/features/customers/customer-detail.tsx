@@ -7,6 +7,7 @@ import { FileText, Pencil, Route, Users } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
+import { CustomerMonthlyExpenses } from "./customer-monthly-expenses"
 import { ChartCard } from "@/components/shared/chart-card"
 import { DataTable, type Column } from "@/components/shared/data-table"
 import { DetailList } from "@/components/shared/entity-drawer"
@@ -157,8 +158,9 @@ export function CustomerDetail({ id }: { id: string }) {
       </div>
 
       <Tabs defaultValue="overview">
-        <TabsList>
+        <TabsList className="max-w-full justify-start overflow-x-auto">
           <TabsTrigger value="overview">Overview</TabsTrigger>
+          <TabsTrigger value="expenses">Monthly Expenses</TabsTrigger>
           {can("vehicles") && <TabsTrigger value="vehicles">Vehicles</TabsTrigger>}
           {finance && <TabsTrigger value="invoices">Invoices ({views!.length})</TabsTrigger>}
           <TabsTrigger value="trips">Trips</TabsTrigger>
@@ -223,6 +225,12 @@ export function CustomerDetail({ id }: { id: string }) {
               <CardContent className="py-6 text-center text-sm text-muted-foreground">Financial summary hidden for your role.</CardContent>
             </Card>
           )}
+        </TabsContent>
+
+        {/* Monthly Expenses (owner, 1 Dec 2026): its own tab, right after Overview — this customer's vehicles' costs in one
+            month, category by category (features/customers/customer-monthly-expenses.tsx). */}
+        <TabsContent value="expenses" className="mt-3">
+          <CustomerMonthlyExpenses customerId={c.id} />
         </TabsContent>
 
         <TabsContent value="invoices" className="mt-3">

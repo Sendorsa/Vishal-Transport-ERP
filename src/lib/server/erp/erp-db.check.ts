@@ -1621,6 +1621,7 @@ async function main() {
       assert.ok(dev.monthRows.get(M0)!.some(isTankerFill), "this month's tanker fills are covered too")
       // Tanker fills, each pump's latest rate: the same as from every fill.
       assert.deepEqual(await call(DEV, "diesel.listTankerFills"), dev.full.filter(isTankerFill), "tanker fills")
+      assert.deepEqual(await call(DEV, "adblue.listMonth", M0), (await call<{ date: string }[]>(DEV, "adblue.list")).filter((e) => e.date.startsWith(M0)), "AdBlue, one month (the customer expense sheet) = the full list's month")
       const latest = new Map<string, DieselEntry>()
       for (const e of dev.full) {
         const cur = latest.get(e.vendorId)

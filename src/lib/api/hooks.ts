@@ -91,6 +91,8 @@ export const useVehicles = () => useQuery({ queryKey: queryKeys.vehicles, queryF
 export const useDrivers = () => useQuery({ queryKey: queryKeys.drivers, queryFn: () => api.drivers.list() })
 export const useTrips = () => useQuery({ queryKey: queryKeys.trips, queryFn: () => api.trips.list() })
 export const useAdBlueEntries = () => useQuery({ queryKey: queryKeys.adblue_entries, queryFn: () => api.adblue.list(), select: withRuns })
+/** One month's AdBlue entries, as the list reports them (cost, customer) — not the whole history (the customer expense sheet). */
+export const useAdBlueMonth = (month: string, enabled = true) => useQuery({ queryKey: [...queryKeys.adblue_entries, "month", month], queryFn: () => api.adblue.listMonth(month), enabled })
 /** Every bulk-stock draw (date, litres, order only) — the shared stock, for every role; refreshed with the AdBlue entries. */
 export const useAdBlueStockDraws = () => useQuery({ queryKey: [...queryKeys.adblue_entries, "stock"], queryFn: () => api.adblueStock.list() })
 /** Registration of every vehicle with an AdBlue entry — the AdBlue page names each record's vehicle (every role). */
@@ -788,7 +790,7 @@ export function useDeleteIndustrialSupply() {
 /* ------------------------------------------------------------------ Tyre Data (owner, 17 Nov 2026) */
 
 export const useTyreMasters = () => useQuery({ queryKey: queryKeys.tyre_masters, queryFn: () => api.tyreMasters.list() })
-export const useTyreInvoices = () => useQuery({ queryKey: queryKeys.tyre_invoices, queryFn: () => api.tyreInvoices.list() })
+export const useTyreInvoices = (enabled = true) => useQuery({ queryKey: queryKeys.tyre_invoices, queryFn: () => api.tyreInvoices.list(), enabled })
 
 /** Add (no id) or rename (id) a supplier, repair type, tyre brand or size. */
 export function useSaveTyreMaster() {

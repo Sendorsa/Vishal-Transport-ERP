@@ -2826,6 +2826,14 @@ export const api = {
   adblue: {
     /** GET /api/adblue-entries — customerId = customer assigned to the vehicle on the entry date. */
     list: async () => valued(resolved(await adblue.list())),
+    /**
+     * One month's entries as `list` reports them (cost and customer). Costing reads the whole AdBlue history (weighted
+     * average), so the server still does; only the month is sent (the customer expense sheet).
+     */
+    async listMonth(month: string) {
+      if (!isMonthKey(String(month))) throw new Error("Choose a valid month.")
+      return valued(resolved(await adblue.list())).filter((e) => monthKey(e.date) === month)
+    },
     /** POST /api/adblue-entries — draws from inventory; closing km must sit between the vehicle's previous and next entries. */
     create: (input: AdBlueInput) =>
       tx(async () => {
