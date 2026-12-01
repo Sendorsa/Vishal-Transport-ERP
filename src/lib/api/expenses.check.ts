@@ -422,7 +422,8 @@ async function main() {
   assert.deepEqual([lockEvent?.action, lockEvent?.module, lockEvent?.label], ["MONTH_LOCKED", "Expense", "Road Tax · November 2026"], "audited, naming the section")
   /* 8. owner, 27 Nov 2026 — Road Tax paying company and descriptions; Broker credit and payments; Fines driver */
   setRole("DEV")
-  const { brokerOutstanding, brokerLedger, brokerMonthAccounts } = await import("@/domain/expenses")
+  const { brokerOutstanding, brokerLedger, brokerMonthAccounts, brokerAccounts, billOutstanding, billStatus, fifoAllocation, paymentAdvance } = await import("@/domain/expenses")
+  const { PossibleDuplicateError } = await import("./index")
   // Road Tax: the paying company is required and stored on the entry, never taken from the vehicle.
   await assert.rejects(api.expenses.create({ ...rt, date: "2026-10-05", companyCode: null }), /paying company/, "no paying company: refused")
   const vt = await api.expenses.create({ ...rt, date: "2026-10-05", companyCode: "VT", description: "tn  tp" })
@@ -449,7 +450,10 @@ async function main() {
   const ABC = "ABC Bunk Broker"
   const bill = (billNo: string, amount: number, date: string, vehicleIds: string[] = []) => api.expenses.create(base("BROKER", { broker: ABC, billNo, description: `Bunk bill ${billNo}`, amount, date, vehicleIds }))
   const payABC = (paidAmount: number, date: string, remarks = "") => api.expenses.create(base("BROKER", { entryType: "PAYMENT", broker: ABC, paidAmount, date, paymentDate: date, remarks }))
-  await assert.rejects(payABC(100, "2026-09-01"), /had ₹0.00 outstanding on 01-09-2026/, "nothing billed yet: no payment")
+  // Credit management (owner, 2 Dec 2026): paying before any bill is an advance, no longer refused.
+  const early = await payABC(100, "2026-09-01")
+  assert.deepEqual([brokerOutstanding(all(), ABC), brokerAccounts(all(), []).find((a) => a.broker === ABC)!.advance], [-100, 100], "nothing billed yet: the payment is an advance")
+  await api.expenses.remove(early.id, "Test advance")
   const b001 = await bill("001", 10000, "2026-09-05", [v1.id])
   const b002 = await bill("002", 15000, "2026-09-12")
   const b003 = await bill("003", 20000, "2026-09-20", [v2.id])
@@ -465,11 +469,11 @@ async function main() {
   assert.equal(brokerOutstanding(all(), ABC), 15000)
   assert.equal(bills(), billsBefore, "no bill changed or allocated — the September bills stay as they were")
   assert.equal(all().filter((x) => x.entryType === "CHARGE" && x.broker === ABC).length, 3, "no artificial bill")
-  // Phase 2B (C-6): an identical payment asks for confirmation instead of a flat refusal (section 10) — this one would
-  // also overpay (15,000 left), so it is refused by the ledger rule either way.
-  await assert.rejects(payABC(30000, "2026-10-10"), /a payment can't be more than that/, "the same payment again: never an overpayment")
-  await assert.rejects(payABC(15000.01, "2026-10-20"), /had ₹15,000.00 outstanding on 20-10-2026/, "never more than the broker's outstanding")
-  await assert.rejects(api.expenses.update(bulk1.id, { ...bulk1, paidAmount: 45000.5 }), /a payment can't be more than that/, "an edit neither")
+  // Phase 2B (C-6): an identical payment asks for confirmation. Paying more than owed is an advance (2 Dec 2026).
+  await assert.rejects(payABC(30000, "2026-10-10"), (e) => e instanceof PossibleDuplicateError, "the same payment again: confirmation first")
+  const over = await payABC(15000.01, "2026-10-20")
+  assert.equal(brokerOutstanding(all(), ABC), -0.01, "more than the broker's outstanding: saved, ₹0.01 ahead")
+  await api.expenses.remove(over.id, "Test advance")
   const bulk2 = await payABC(10000, "2026-10-25")
   assert.equal(brokerOutstanding(all(), ABC), 5000, "a second, partial payment: 5,000 left")
   // Months: bills in September, payments in October; Opening + Bills − Payments = Closing.
@@ -480,17 +484,45 @@ async function main() {
   for (const m of ["2026-09", "2026-10", "2026-11"]) for (const a of brokerMonthAccounts(all(), m)) assert.equal(round2(a.opening + a.bills - a.payments), a.closing, `${m} ${a.broker}: opening + bills − payments = closing`)
   assert.deepEqual([monthSummary("BROKER", all(), "2026-09").expense >= 45000, monthSummary("BROKER", all(), "2026-10").expense], [true, 20000], "expense = the month's bills (October: Ravi's bill), never a payment")
   await assert.rejects(api.expenses.update(b002.id, { ...b002, amount: 14000 }), /September 2026 is locked in Broker Charges/, "a locked month's bill stays protected")
-  // A bill can't be made smaller, or deleted, so that the broker was paid more than billed.
+  // A bill can't be made smaller than, or deleted while, payments settle it (allocations, 2 Dec 2026).
   const b004 = await bill("004", 5000, "2026-10-26")
-  await payABC(10000, "2026-10-27")
+  const p004 = await api.expenses.create(base("BROKER", { entryType: "PAYMENT", broker: ABC, paidAmount: 10000, date: "2026-10-27", paymentDate: "2026-10-27" }), { allocate: [{ billId: b004.id, amount: 5000 }] })
   assert.equal(brokerOutstanding(all(), ABC), 0, "settled")
-  await assert.rejects(api.expenses.update(b004.id, { ...b004, amount: 4000 }), /paid ₹1,000.00 more than billed/)
-  await assert.rejects(api.expenses.remove(b004.id, "Wrong bill"), /paid ₹5,000.00 more than billed/)
-  await assert.rejects(payABC(1, "2026-10-12"), /a payment can't be more than that/, "a back-dated payment that would overpay a later date: refused")
+  await assert.rejects(api.expenses.update(b004.id, { ...b004, amount: 4000 }), /₹5,000.00 settled by payments/)
+  await assert.rejects(api.expenses.remove(b004.id, "Wrong bill"), /delete those payments first/)
+  const back = await payABC(1, "2026-10-12")
+  assert.equal(brokerOutstanding(all(), ABC), -1, "a back-dated payment beyond what's owed: an advance")
+  await api.expenses.remove(back.id, "Test advance")
   await assert.rejects(api.expenses.create(base("BROKER", { entryType: "PAYMENT", paidAmount: 10, date: "2026-10-28", paymentDate: "2026-10-28" })), /Choose the broker/)
   await assert.rejects(api.expenses.create(base("BROKER", { entryType: "PAYMENT", broker: "Nobody", paidAmount: 10, date: "2026-10-28", paymentDate: "2026-10-28" })), /isn't in the broker list/)
   await assert.rejects(api.expenses.update(bulk2.id, { ...bulk2, entryType: "CHARGE", amount: 10000, description: "x" }), /stays one/, "a payment never becomes a bill")
   assert.deepEqual(brokerLedger(all(), ABC).map((r) => [r.entry.entryType, r.entry.billNo ?? "", r.balance]), [["CHARGE", "001", 10000], ["CHARGE", "002", 25000], ["CHARGE", "003", 45000], ["PAYMENT", "", 15000], ["PAYMENT", "", 5000], ["CHARGE", "004", 10000], ["PAYMENT", "", 0]], "the full ledger: every bill and payment, in order")
+
+  // Credit management (owner, 2 Dec 2026): outstanding / advance from allocations; history kept as recorded.
+  {
+    const allocs = readCollection("broker_allocations")
+    const acc = brokerAccounts(all(), allocs).find((a) => a.broker === ABC)!
+    assert.equal(round2(acc.outstanding - acc.advance), brokerOutstanding(all(), ABC), "Outstanding − Advance = the ledger balance (nothing counted twice)")
+    assert.deepEqual([billStatus(all().find((x) => x.id === b004.id)!, allocs), billStatus(b001, allocs), paymentAdvance(all().find((x) => x.id === p004.id)!, allocs)], ["PAID", "CREDIT", 5000], "b004 Paid; 001 Credit (old payments unallocated); p004's 5,000 an advance")
+    // A historical bill with Amount Paid on it: that part counts as settled; FIFO takes the opening balance first.
+    await api.brokers.create("Hist Broker")
+    const H = "Hist Broker"
+    // (Openings come only from the import — an in-memory one here, for the pure FIFO rule.)
+    const ob = { ...base("BROKER", { entryType: "BROUGHT_FORWARD", broker: H, description: "Opening", amount: 700, date: "2026-08-01" }), id: "exp_ob_check", customerId: null, createdAt: "2026-08-01T00:00:00Z", updatedAt: "2026-08-01T00:00:00Z" }
+    const hb = { ...ob, id: "exp_hb_check", entryType: "CHARGE" as const, billNo: "H1", description: "Old bill (recorded before 27 Nov 2026)", amount: 1000, paidAmount: 400, paymentDate: "2026-08-05", date: "2026-08-05" }
+    assert.deepEqual([billOutstanding(hb, []), billStatus(hb, []), hb.settlement ?? null], [600, "PARTIAL", null], "an older bill's Amount Paid stays settled; no Payment Mode invented")
+    assert.deepEqual(fifoAllocation([hb, ob], [], 1000), [{ billId: ob.id, amount: 700 }, { billId: hb.id, amount: 300 }], "FIFO: the opening balance, then the oldest bill")
+    // Paid on Spot (browser backend): one linked payment, settled; Credit: none.
+    const n = all().length
+    const spot = await api.expenses.create(base("BROKER", { broker: H, billNo: "H2", description: "Spot bill", amount: 250, date: "2026-10-23" }), { spot: { date: "2026-10-23", paymentMode: "UPI" } })
+    const credit = await api.expenses.create(base("BROKER", { broker: H, billNo: "H3", description: "Credit bill", amount: 90, date: "2026-10-24", settlement: "CREDIT" }))
+    const pays = all().filter((x) => x.broker === H && x.entryType === "PAYMENT")
+    assert.deepEqual([all().length - n, pays.length, pays[0].paidAmount, spot.settlement, credit.settlement], [3, 1, 250, "SPOT", "CREDIT"], "Spot: bill + one payment; Credit: the bill alone")
+    assert.deepEqual([billStatus(spot, readCollection("broker_allocations")), billStatus(credit, readCollection("broker_allocations"))], ["PAID", "CREDIT"])
+    await assert.rejects(api.expenses.create(base("BROKER", { broker: H, billNo: "H4", description: "x", amount: 10, date: "2026-10-25" }), { spot: { date: "2026-10-24", paymentMode: "UPI" } }), /before its bill date/, "a spot payment never before the bill")
+    await assert.rejects(api.expenses.create(base("BROKER", { broker: H, billNo: "H5", description: "x", amount: 10, date: "2026-10-25" }), { spot: { date: "2026-10-25", paymentMode: "" } }), /payment method/, "…and names its method")
+    assert.equal(all().filter((x) => x.broker === H && ["H4", "H5"].includes(x.billNo ?? "")).length, 0, "…a refused spot save leaves no bill behind")
+  }
 
   // Fines: the driver from the driver master — by id; the name shown follows the master.
   const drv = await api.drivers.create({ name: "Check Driver Fine", phone: "", licenseNo: "KA01 2020 0001234", licenseValidTill: "", companyCode: null, status: "ACTIVE" })

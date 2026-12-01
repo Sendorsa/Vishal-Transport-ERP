@@ -3,6 +3,7 @@
 import { useMemo, useState } from "react"
 import { IndianRupee, Lock, Plus, ReceiptText, X } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { CreatableSelect } from "@/components/shared/creatable-select"
@@ -16,8 +17,13 @@ import { CompanyBadge, StatusBadge } from "@/components/shared/status-badge"
 import { monthLabel } from "@/domain/diesel"
 import { canEditMonth } from "@/domain/month-lock"
 import {
+  BILL_STATUS_LABEL,
   BROKER_ENTRY_LABEL,
-  brokerPayStatus,
+  allocatedFromPayment,
+  billOutstanding,
+  billStatus,
+  isBrokerPayment,
+  paymentAdvance,
   customerOfRecord,
   EXPENSE_SECTIONS,
   expenseMatches,
@@ -45,7 +51,8 @@ import type { Expense, ExpenseSection } from "@/lib/types"
 import { useExpenseData } from "./expense-data"
 import { ExpenseDialog } from "./expense-form"
 import { ExpenseMonthBar } from "./expense-month-bar"
-import { BrokerPaymentDialog } from "./broker-payment"
+import { AllocatePaymentDialog, BrokerPaymentDialog } from "./broker-payment"
+import { BILL_TONE, BrokerOutstandingTab } from "./broker-outstanding"
 
 const PAY_LABEL = { PAID: "Paid", PARTIAL: "Partly paid", UNPAID: "Unpaid" } as const
 
@@ -66,6 +73,9 @@ export function ExpensePage({ section }: { section: ExpenseSection }) {
   const [editor, setEditor] = useState<{ expense?: Expense } | null>(null)
   const [deleting, setDeleting] = useState<Row | null>(null)
   const [paying, setPaying] = useState<{ broker?: string; payment?: Expense } | null>(null)
+  // Broker Charges (owner, 2 Dec 2026): Charges · Payments · Outstanding.
+  const [tab, setTab] = useState<"charges" | "payments" | "outstanding">("charges")
+  const [allocating, setAllocating] = useState<Expense | null>(null)
   const today = todayISO()
   const broker = section === "BROKER"
   const set = (k: keyof ExpenseFilters) => (v: string) => setF((s) => ({ ...s, [k]: v === ALL ? "" : v }))
@@ -89,7 +99,8 @@ export function ExpensePage({ section }: { section: ExpenseSection }) {
         customerId,
         regs: x.vehicleIds.map(d.regOf),
         company: broker ? x.operatingCompany : d.customerName(customerId),
-        status: hasValidity(section) ? validityOf(x, all, today) : section === "FINE" ? x.paymentStatus : brokerPayStatus(x),
+        // Broker bills: Paid / Partial / Credit from what settled them (allocations + Amount Paid on an older bill).
+        status: hasValidity(section) ? validityOf(x, all, today) : section === "FINE" ? x.paymentStatus : broker && !isBrokerPayment(x) ? billStatus(x, d.allocations) : null,
       }
       }),
     [all, d, broker, section, today, month]
@@ -101,8 +112,8 @@ export function ExpensePage({ section }: { section: ExpenseSection }) {
       const x = r.driverId ? d.driver.get(r.driverId) : undefined
       return x ? [x.name, x.licenseNo] : []
     }
-    return rows.filter((r) => expenseMatches(r, f, r.regs, r.status, driverText(r))).sort((a, b) => b.date.localeCompare(a.date) || b.createdAt.localeCompare(a.createdAt) || (a.id < b.id ? 1 : -1))
-  }, [rows, f, d.driver])
+    return rows.filter((r) => (!broker || (tab === "payments") === isBrokerPayment(r)) && expenseMatches(r, f, r.regs, r.status, driverText(r))).sort((a, b) => b.date.localeCompare(a.date) || b.createdAt.localeCompare(a.createdAt) || (a.id < b.id ? 1 : -1))
+  }, [rows, f, d.driver, broker, tab])
   const total = round2(shown.reduce((s, r) => s + r.amount, 0))
 
   const opts = useMemo(() => {
@@ -125,7 +136,9 @@ export function ExpensePage({ section }: { section: ExpenseSection }) {
       broker: byKey(rows.map((r) => r.broker)),
       status: hasValidity(section)
         ? (Object.keys(VALIDITY_LABEL) as ValidityStatus[]).map((k) => ({ value: k, label: VALIDITY_LABEL[k].label }))
-        : (Object.keys(PAY_LABEL) as (keyof typeof PAY_LABEL)[]).filter((k) => broker || k !== "PARTIAL").map((k) => ({ value: k, label: PAY_LABEL[k] })),
+        : broker
+          ? (Object.keys(BILL_STATUS_LABEL) as (keyof typeof BILL_STATUS_LABEL)[]).map((k) => ({ value: k, label: BILL_STATUS_LABEL[k] }))
+          : (Object.keys(PAY_LABEL) as (keyof typeof PAY_LABEL)[]).filter((k) => k !== "PARTIAL").map((k) => ({ value: k, label: PAY_LABEL[k] })),
     }
   }, [rows, all, d, broker, section])
 
@@ -156,6 +169,7 @@ export function ExpensePage({ section }: { section: ExpenseSection }) {
       const s = VALIDITY_LABEL[r.status as ValidityStatus]
       return <StatusBadge status={r.status} label={s.label} tone={s.tone} />
     }
+    if (broker) return <StatusBadge status={r.status} label={BILL_STATUS_LABEL[r.status as keyof typeof BILL_STATUS_LABEL]} tone={BILL_TONE[r.status as keyof typeof BILL_TONE]} />
     return <StatusBadge status={r.status} label={PAY_LABEL[r.status as keyof typeof PAY_LABEL]} />
   }
   const vehicleCell = (r: Row) =>
@@ -234,22 +248,52 @@ export function ExpensePage({ section }: { section: ExpenseSection }) {
     FINE: [...lead, driverCol, money("amount", "Fine Amount", total), statusCol, date("paymentDate", "Payment Date"), text("paymentReference", "Payment Reference", true), text("description", "Description"), remarksCol, actions],
     // Broker Charges (owner, 25 Nov 2026): Date, Vehicle Number, Company, Broker Name, Type, Description, Broker Amount,
     // Payment Type, Remarks — then the other recorded details.
-    BROKER: [
-      dateCol,
-      vehicleCol,
-      companyCol,
-      text("broker", "Broker Name"),
-      typeCol,
-      { id: "billNo", header: "Bill No.", sortValue: (r) => r.billNo ?? "", cell: (r) => r.billNo || <span className="text-muted-foreground">—</span> },
-      text("description", "Description"),
-      // Broker Amount: what the entry's Broker Amount was — a payment's amount paid, a charge's or opening balance's amount.
-      { id: "amount", header: "Broker Amount", align: "right", sortValue: (r) => (r.entryType === "PAYMENT" ? r.paidAmount : r.amount), cell: (r) => <span className="num font-medium">{formatINR(r.entryType === "PAYMENT" ? r.paidAmount : r.amount)}</span> },
-      text("paymentMode", "Payment Type"),
-      remarksCol,
-      money("paidAmount", "Paid Amount", round2(shown.reduce((s, r) => s + r.paidAmount, 0))),
-      // Balance, Cleared Date and Status are not shown here (owner, 25 Nov 2026) — still stored and calculated.
-      actions,
-    ],
+    BROKER:
+      tab === "payments"
+        ? [
+            dateCol,
+            text("broker", "Broker Name"),
+            { id: "amount", header: "Payment Amount", align: "right", sortValue: (r) => r.paidAmount, cell: (r) => <span className="num font-medium">{formatINR(r.paidAmount)}</span>, footer: <span className="num">{formatINR(round2(shown.reduce((t, r) => t + r.paidAmount, 0)))}</span> },
+            text("paymentMode", "Method"),
+            text("paymentReference", "Reference / Voucher", true),
+            { id: "allocated", header: "Allocated to Bills", align: "right", sortValue: (r) => allocatedFromPayment(r.id, d.allocations), cell: (r) => <span className="num">{formatINR(allocatedFromPayment(r.id, d.allocations))}</span> },
+            {
+              id: "advance",
+              header: "Advance",
+              align: "right",
+              sortValue: (r) => paymentAdvance(r, d.allocations),
+              cell: (r) =>
+                paymentAdvance(r, d.allocations) > 0 ? (
+                  <span className="inline-flex items-center gap-2">
+                    <span className="num">{formatINR(paymentAdvance(r, d.allocations))}</span>
+                    {mayCreate && !isMonthLocked(d.monthLocks, "BROKER", today.slice(0, 7)) && (
+                      <Button size="sm" variant="outline" className="h-6 px-2 text-xs" onClick={() => setAllocating(r)}>
+                        Allocate
+                      </Button>
+                    )}
+                  </span>
+                ) : (
+                  <span className="num text-muted-foreground">{formatINR(0)}</span>
+                ),
+            },
+            remarksCol,
+            actions,
+          ]
+        : [
+            dateCol,
+            vehicleCol,
+            companyCol,
+            text("broker", "Broker Name"),
+            typeCol,
+            { id: "billNo", header: "Bill No.", sortValue: (r) => r.billNo ?? "", cell: (r) => r.billNo || <span className="text-muted-foreground">—</span> },
+            text("description", "Description"),
+            money("amount", "Bill Amount", total),
+            { id: "outstanding", header: "Outstanding", align: "right", sortValue: (r) => billOutstanding(r, d.allocations), cell: (r) => <span className="num font-medium">{formatINR(billOutstanding(r, d.allocations))}</span>, footer: <span className="num">{formatINR(round2(shown.reduce((t, r) => t + billOutstanding(r, d.allocations), 0)))}</span> },
+            statusCol,
+            { id: "settlement", header: "Payment Mode", hideOnMobile: true, sortValue: (r) => r.settlement ?? "", cell: (r) => (r.settlement === "SPOT" ? "Paid on Spot" : r.settlement === "CREDIT" ? "Credit" : <span className="text-muted-foreground">—</span>) },
+            remarksCol,
+            actions,
+          ],
   }
   // Phone cards: the date is the card title; the same next lines on every page, then the section's amount.
   const mobile: Record<ExpenseSection, string[]> = {
@@ -257,7 +301,7 @@ export function ExpensePage({ section }: { section: ExpenseSection }) {
     INSURANCE: ["vehicle", "company", "type", "amount"],
     FITNESS: ["vehicle", "company", "type", "amount"],
     FINE: ["vehicle", "company", "type", "amount"],
-    BROKER: ["vehicle", "company", "broker", "amount"],
+    BROKER: tab === "payments" ? ["broker", "amount", "advance"] : ["broker", "amount", "outstanding", "status"],
   }
 
   return (
@@ -267,7 +311,7 @@ export function ExpensePage({ section }: { section: ExpenseSection }) {
         meta={local ? <Badge variant="secondary">Phase 1 · this browser only</Badge> : undefined}
         description={
           section === "BROKER"
-            ? `Every bunk bill on its own, against its broker; payments made to the broker in bulk against everything owed.${where}`
+            ? `Bills on credit or paid on the spot; payments settle bills oldest first (or as chosen), anything left is an advance with the broker.${where}`
             : `Every ${meta.one}, newest first. Vehicles come from the vehicle master.${where}`
         }
         actions={
@@ -295,101 +339,118 @@ export function ExpensePage({ section }: { section: ExpenseSection }) {
 
       <ExpenseMonthBar d={d} section={section} month={month} months={months} onMonth={setMonth} />
 
-      <div className="grid gap-3 sm:grid-cols-2 xl:max-w-3xl">
-        <StatsCard
-          label="Number of Invoices"
-          value={cards.invoices}
-          icon={ReceiptText}
-          hint={scopeHint}
-          info={broker ? "Count of bills shown by the filters. Payments and opening balances are not counted." : `Count of ${meta.title.toLowerCase()} entries shown by the filters.`}
-        />
-        <StatsCard
-          label="Total Amount Paid"
-          value={formatINR(cards.paid)}
-          icon={IndianRupee}
-          hint={scopeHint}
-          info={
-            broker
-              ? "Σ payments to brokers shown by the filters + Amount Paid recorded on older bills. Each amount counted once; a bill or opening balance is never a payment."
-              : section === "FINE"
-                ? "Σ the amounts of the fines shown by the filters that are marked Paid. An unpaid fine counts ₹0.00 until it is marked Paid (fines are paid in full; part-payments aren't recorded)."
-                : `Σ the amounts of the ${meta.title.toLowerCase()} entries shown by the filters. Each entry is a payment made on its transaction date.`
-          }
-        />
-      </div>
+      {broker && (
+        <Tabs value={tab} onValueChange={(v) => setTab(v as typeof tab)}>
+          <TabsList>
+            <TabsTrigger value="charges">Charges</TabsTrigger>
+            <TabsTrigger value="payments">Payments</TabsTrigger>
+            <TabsTrigger value="outstanding">Outstanding</TabsTrigger>
+          </TabsList>
+        </Tabs>
+      )}
 
-      <section className="space-y-2">
-        <div className="flex flex-col gap-2 md:flex-row md:flex-wrap md:items-center">
-          <SearchBar value={f.search} onChange={set("search")} placeholder={broker ? "Description, vehicle, broker…" : "Registration, description, remarks…"} className="md:w-72" />
-          {section === "ROAD_TAX" ? (
-            // Customer Company (owner, 27 Nov 2026), from the customer master — not the paying company (VT / VTHPL) next to it.
-            <div className="w-full md:w-52">
-              <CreatableSelect value={f.customer || ALL} onChange={set("customer")} options={[{ value: ALL, label: "All Customer Companies" }, ...opts.customer]} placeholder="All Customer Companies" />
-            </div>
-          ) : (
-            <FilterSelect value={f.vehicleId || ALL} onChange={set("vehicleId")} options={opts.vehicle} placeholder="Vehicle" allLabel="All vehicles" />
-          )}
-          {(section === "INSURANCE" || section === "FITNESS") && (
-            // Filter by Customer (owner, 1 Dec 2026): the customer master; a record matches when its vehicle was assigned to
-            // that customer on the record's date. "No customer" = no assignment that day.
-            <div className="w-full md:w-52" role="group" aria-label="Filter by Customer" title="Filter by Customer">
-              <CreatableSelect value={f.customer || ALL} onChange={set("customer")} options={[{ value: ALL, label: "All Customers" }, ...opts.customer]} placeholder="Filter by Customer" />
-            </div>
-          )}
-          {section !== "INSURANCE" && section !== "FITNESS" && section !== "FINE" && <FilterSelect value={f.company || ALL} onChange={set("company")} options={opts.company} placeholder="Company" allLabel={section === "ROAD_TAX" ? "All Companies" : "All companies"} />}
-          {(section === "ROAD_TAX" || section === "FINE") && <FilterSelect value={f.taxType || ALL} onChange={set("taxType")} options={opts.taxType} placeholder={section === "FINE" ? "Fine type" : "Tax type"} allLabel={section === "FINE" ? "All fine types" : "All tax types"} />}
-          {section === "ROAD_TAX" && (
-            <div className="w-full md:w-48">
-              <CreatableSelect value={f.description || ALL} onChange={set("description")} options={[{ value: ALL, label: "All Descriptions" }, ...opts.description]} placeholder="All Descriptions" />
-            </div>
-          )}
-          {section === "INSURANCE" && <FilterSelect value={f.provider || ALL} onChange={set("provider")} options={opts.provider} placeholder="Provider" allLabel="All providers" />}
-          {broker && <FilterSelect value={f.broker || ALL} onChange={set("broker")} options={opts.broker} placeholder="Broker" allLabel="All brokers" />}
-          <FilterSelect value={f.status || ALL} onChange={set("status")} options={opts.status} placeholder={hasValidity(section) ? "Validity" : "Payment status"} allLabel={hasValidity(section) ? "Any validity" : "Any payment status"} />
-          <div className="flex items-center gap-1.5">
-            <Input type="date" value={f.from} max={f.to || undefined} onChange={(e) => set("from")(e.target.value)} className="h-8 w-36 bg-background" aria-label="From date" />
-            <span className="text-xs text-muted-foreground">to</span>
-            <Input type="date" value={f.to} min={f.from || undefined} onChange={(e) => set("to")(e.target.value)} className="h-8 w-36 bg-background" aria-label="To date" />
-          </div>
-          {filtered && (
-            <Button variant="ghost" size="sm" className="h-8 text-muted-foreground" onClick={() => setF(NO_FILTERS)}>
-              <X /> Reset filters
-            </Button>
-          )}
-        </div>
-        {(section === "INSURANCE" || section === "FITNESS") && <p className="text-xs text-muted-foreground">Status from the valid-till date: Expiring = within 30 days; Renewed = a later record of the same vehicle runs past it.</p>}
-        {toConfirm > 0 && (
-          <p className="text-xs text-amber-800 dark:text-amber-300">
-            {toConfirm} entr{toConfirm === 1 ? "y was" : "ies were"} saved before the paying company had to be chosen — the company may have been filled in from the vehicle. Marked “Check”: open ✏️, confirm VT or VTHPL and save.
-          </p>
-        )}
-        {section === "ROAD_TAX" && <p className="text-xs text-muted-foreground">Status from Tax Valid Till: Expiring = within 30 days; Renewed = a later record of the same vehicle and description runs past it. Each tax keeps its own period.</p>}
-      </section>
-
-      {rows.length === 0 ? (
-        <EmptyState
-          icon={locked ? Lock : ReceiptText}
-          title={`No ${meta.title.toLowerCase()} recorded in ${monthLabel(month)}`}
-          description={locked ? `${monthLabel(month)} is locked — nothing can be added.` : broker ? "Record a bill against its broker, or a payment to a broker." : `Record ${/^[aeiou]/i.test(meta.one) ? "an" : "a"} ${meta.one} against a vehicle from the vehicle master.`}
-          action={
-            mayCreate && !locked ? (
-              <Button onClick={() => setEditor({})}>
-                <Plus /> Add {meta.one}
-              </Button>
-            ) : undefined
-          }
-        />
+      {broker && tab === "outstanding" ? (
+        <BrokerOutstandingTab d={d} broker={f.broker} />
       ) : (
-        <DataTable data={shown} getRowId={(r) => r.id} columns={columns[section]} showFooter emptyMessage="No entry matches the filters." mobileColumns={mobile[section]} />
+        <>
+          <div className="grid gap-3 sm:grid-cols-2 xl:max-w-3xl">
+            <StatsCard
+              label="Number of Invoices"
+              value={cards.invoices}
+              icon={ReceiptText}
+              hint={scopeHint}
+              info={broker ? "Count of bills shown by the filters. Payments and opening balances are not counted." : `Count of ${meta.title.toLowerCase()} entries shown by the filters.`}
+            />
+            <StatsCard
+              label="Total Amount Paid"
+              value={formatINR(cards.paid)}
+              icon={IndianRupee}
+              hint={scopeHint}
+              info={
+                broker
+                  ? "Σ payments to brokers shown by the filters + Amount Paid recorded on older bills. Each amount counted once; a bill or opening balance is never a payment."
+                  : section === "FINE"
+                    ? "Σ the amounts of the fines shown by the filters that are marked Paid. An unpaid fine counts ₹0.00 until it is marked Paid (fines are paid in full; part-payments aren't recorded)."
+                    : `Σ the amounts of the ${meta.title.toLowerCase()} entries shown by the filters. Each entry is a payment made on its transaction date.`
+              }
+            />
+          </div>
+
+          <section className="space-y-2">
+            <div className="flex flex-col gap-2 md:flex-row md:flex-wrap md:items-center">
+              <SearchBar value={f.search} onChange={set("search")} placeholder={broker ? "Description, vehicle, broker…" : "Registration, description, remarks…"} className="md:w-72" />
+              {section === "ROAD_TAX" ? (
+                // Customer Company (owner, 27 Nov 2026), from the customer master — not the paying company (VT / VTHPL) next to it.
+                <div className="w-full md:w-52">
+                  <CreatableSelect value={f.customer || ALL} onChange={set("customer")} options={[{ value: ALL, label: "All Customer Companies" }, ...opts.customer]} placeholder="All Customer Companies" />
+                </div>
+              ) : (
+                <FilterSelect value={f.vehicleId || ALL} onChange={set("vehicleId")} options={opts.vehicle} placeholder="Vehicle" allLabel="All vehicles" />
+              )}
+              {(section === "INSURANCE" || section === "FITNESS") && (
+                // Filter by Customer (owner, 1 Dec 2026): the customer master; a record matches when its vehicle was assigned to
+                // that customer on the record's date. "No customer" = no assignment that day.
+                <div className="w-full md:w-52" role="group" aria-label="Filter by Customer" title="Filter by Customer">
+                  <CreatableSelect value={f.customer || ALL} onChange={set("customer")} options={[{ value: ALL, label: "All Customers" }, ...opts.customer]} placeholder="Filter by Customer" />
+                </div>
+              )}
+              {section !== "INSURANCE" && section !== "FITNESS" && section !== "FINE" && <FilterSelect value={f.company || ALL} onChange={set("company")} options={opts.company} placeholder="Company" allLabel={section === "ROAD_TAX" ? "All Companies" : "All companies"} />}
+              {(section === "ROAD_TAX" || section === "FINE") && <FilterSelect value={f.taxType || ALL} onChange={set("taxType")} options={opts.taxType} placeholder={section === "FINE" ? "Fine type" : "Tax type"} allLabel={section === "FINE" ? "All fine types" : "All tax types"} />}
+              {section === "ROAD_TAX" && (
+                <div className="w-full md:w-48">
+                  <CreatableSelect value={f.description || ALL} onChange={set("description")} options={[{ value: ALL, label: "All Descriptions" }, ...opts.description]} placeholder="All Descriptions" />
+                </div>
+              )}
+              {section === "INSURANCE" && <FilterSelect value={f.provider || ALL} onChange={set("provider")} options={opts.provider} placeholder="Provider" allLabel="All providers" />}
+              {broker && <FilterSelect value={f.broker || ALL} onChange={set("broker")} options={opts.broker} placeholder="Broker" allLabel="All brokers" />}
+              <FilterSelect value={f.status || ALL} onChange={set("status")} options={opts.status} placeholder={hasValidity(section) ? "Validity" : "Payment status"} allLabel={hasValidity(section) ? "Any validity" : "Any payment status"} />
+              <div className="flex items-center gap-1.5">
+                <Input type="date" value={f.from} max={f.to || undefined} onChange={(e) => set("from")(e.target.value)} className="h-8 w-36 bg-background" aria-label="From date" />
+                <span className="text-xs text-muted-foreground">to</span>
+                <Input type="date" value={f.to} min={f.from || undefined} onChange={(e) => set("to")(e.target.value)} className="h-8 w-36 bg-background" aria-label="To date" />
+              </div>
+              {filtered && (
+                <Button variant="ghost" size="sm" className="h-8 text-muted-foreground" onClick={() => setF(NO_FILTERS)}>
+                  <X /> Reset filters
+                </Button>
+              )}
+            </div>
+            {(section === "INSURANCE" || section === "FITNESS") && <p className="text-xs text-muted-foreground">Status from the valid-till date: Expiring = within 30 days; Renewed = a later record of the same vehicle runs past it.</p>}
+            {toConfirm > 0 && (
+              <p className="text-xs text-amber-800 dark:text-amber-300">
+                {toConfirm} entr{toConfirm === 1 ? "y was" : "ies were"} saved before the paying company had to be chosen — the company may have been filled in from the vehicle. Marked “Check”: open ✏️, confirm VT or VTHPL and save.
+              </p>
+            )}
+            {section === "ROAD_TAX" && <p className="text-xs text-muted-foreground">Status from Tax Valid Till: Expiring = within 30 days; Renewed = a later record of the same vehicle and description runs past it. Each tax keeps its own period.</p>}
+          </section>
+
+          {rows.length === 0 ? (
+            <EmptyState
+              icon={locked ? Lock : ReceiptText}
+              title={`No ${meta.title.toLowerCase()} recorded in ${monthLabel(month)}`}
+              description={locked ? `${monthLabel(month)} is locked — nothing can be added.` : broker ? "Record a bill against its broker, or a payment to a broker." : `Record ${/^[aeiou]/i.test(meta.one) ? "an" : "a"} ${meta.one} against a vehicle from the vehicle master.`}
+              action={
+                mayCreate && !locked ? (
+                  <Button onClick={() => setEditor({})}>
+                    <Plus /> Add {meta.one}
+                  </Button>
+                ) : undefined
+              }
+            />
+          ) : (
+            <DataTable data={shown} getRowId={(r) => r.id} columns={columns[section]} showFooter emptyMessage="No entry matches the filters." mobileColumns={mobile[section]} />
+          )}
+        </>
       )}
 
       {paying && <BrokerPaymentDialog d={d} broker={paying.broker} payment={paying.payment} onClose={() => setPaying(null)} />}
+      {allocating && <AllocatePaymentDialog d={d} payment={allocating} onClose={() => setAllocating(null)} />}
       {editor && <ExpenseDialog key={editor.expense?.id ?? "new"} section={section} expense={editor.expense} defaultDate={defaultDate} onClose={() => setEditor(null)} />}
       {deleting && (
         <DeleteDialog
           title={`Delete this ${meta.one}?`}
           record={[deleting.regs.join(", ") || deleting.broker, deleting.description || deleting.taxType || deleting.provider, formatDate(deleting.date), formatINR(deleting.entryType === "PAYMENT" ? deleting.paidAmount : deleting.amount)].filter(Boolean).join(" · ")}
-          impact={`The entry is removed from ${meta.title}${broker ? " and the broker's balance recalculates" : ""}. The Audit Log keeps its full details.`}
+          impact={`The entry is removed from ${meta.title}${broker ? (isBrokerPayment(deleting) ? " with its allocations — the bills it settled become outstanding again" : " and the broker's balance recalculates") : ""}. The Audit Log keeps its full details.`}
           pending={del.isPending}
           onConfirm={(reason) => del.mutateAsync({ id: deleting.id, version: deleting.updatedAt, reason })}
           onClose={() => setDeleting(null)}

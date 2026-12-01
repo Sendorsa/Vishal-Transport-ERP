@@ -6,7 +6,7 @@
 import { expiryOf } from "@/domain/compliance"
 import { assignmentIndex, assignmentOn, type AssignmentPeriod } from "@/domain/assignments"
 import { round2 } from "@/lib/format"
-import type { BrokerEntryType, Expense, ExpenseMonthLock, ExpenseSection, NewEntity } from "@/lib/types"
+import type { BrokerAllocation, BrokerEntryType, Expense, ExpenseMonthLock, ExpenseSection, NewEntity } from "@/lib/types"
 
 export const EXPENSE_SECTIONS: Record<ExpenseSection, { title: string; one: string; href: string; recordType: string }> = {
   ROAD_TAX: { title: "Road Tax", one: "road tax payment", href: "/road-tax", recordType: "Road tax" },
@@ -214,6 +214,119 @@ export type BrokerPayStatus = "PAID" | "PARTIAL" | "UNPAID"
 export function brokerPayStatus(x: Expense): BrokerPayStatus | null {
   if (x.entryType !== "CHARGE") return null
   return x.paidAmount >= x.amount ? "PAID" : x.paidAmount > 0 ? "PARTIAL" : "UNPAID"
+}
+
+/* ------------------------------------------------------------------ Broker payments and allocations (owner, 2 Dec 2026) */
+
+/**
+ * Credit management (owner, 2 Dec 2026 — supersedes 27 Nov's "a payment is never tied to a bill" and "never paid more
+ * than billed"). A payment is allocated to bills by allocation records of its own (`BrokerAllocation`):
+ *   Bill outstanding  = amount − Amount Paid recorded on an older bill itself − Σ allocations to it   (never below 0)
+ *   Bill status       = Paid (nothing outstanding) · Partial (part settled) · Credit (nothing settled)
+ *   Payment advance   = paid − Σ its allocations   (an advance with the broker: never taken off a bill until allocated)
+ *   Broker            = Outstanding = Σ bills' outstanding · Advance = Σ payments' advance
+ *                       (Outstanding − Advance = the old ledger balance, brokerOutstanding: nothing double counted)
+ * An opening balance is settled like a bill. Payments recorded before 2 Dec 2026 were never allocated: all advance until
+ * someone allocates them (owner's choice) — no allocation is ever invented.
+ */
+/** A broker payment's method (Add Payment / Paid on Spot). */
+export const BROKER_PAYMENT_METHODS = ["Cash", "UPI", "NEFT", "RTGS", "IMPS", "Cheque"]
+
+export const isBrokerBill = (x: Pick<Expense, "section" | "entryType">) => x.section === "BROKER" && (x.entryType === "CHARGE" || x.entryType === "BROUGHT_FORWARD")
+export const isBrokerPayment = (x: Pick<Expense, "section" | "entryType">) => x.section === "BROKER" && x.entryType === "PAYMENT"
+
+const allocSum = (allocs: Pick<BrokerAllocation, "billId" | "paymentId" | "amount">[], key: "billId" | "paymentId", id: string) => round2(allocs.reduce((t, a) => t + (a[key] === id ? a.amount : 0), 0))
+export const allocatedToBill = (billId: string, allocs: Pick<BrokerAllocation, "billId" | "paymentId" | "amount">[]) => allocSum(allocs, "billId", billId)
+export const allocatedFromPayment = (paymentId: string, allocs: Pick<BrokerAllocation, "billId" | "paymentId" | "amount">[]) => allocSum(allocs, "paymentId", paymentId)
+
+/** What is still owed on a bill (or opening balance). */
+export const billOutstanding = (bill: Pick<Expense, "id" | "amount" | "paidAmount">, allocs: Pick<BrokerAllocation, "billId" | "paymentId" | "amount">[]) =>
+  round2(Math.max(0, bill.amount - bill.paidAmount - allocatedToBill(bill.id, allocs)))
+/** What a payment has not settled on any bill: an advance with the broker. */
+export const paymentAdvance = (payment: Pick<Expense, "id" | "paidAmount">, allocs: Pick<BrokerAllocation, "billId" | "paymentId" | "amount">[]) =>
+  round2(Math.max(0, payment.paidAmount - allocatedFromPayment(payment.id, allocs)))
+
+export type BillStatus = "PAID" | "PARTIAL" | "CREDIT"
+export const BILL_STATUS_LABEL: Record<BillStatus, string> = { PAID: "Paid", PARTIAL: "Partial", CREDIT: "Credit" }
+export function billStatus(bill: Pick<Expense, "id" | "amount" | "paidAmount">, allocs: Pick<BrokerAllocation, "billId" | "paymentId" | "amount">[]): BillStatus {
+  const out = billOutstanding(bill, allocs)
+  return out <= 0 ? "PAID" : out < bill.amount ? "PARTIAL" : "CREDIT"
+}
+
+/** FIFO (the default allocation): the broker's bills with something outstanding, oldest first, until `amount` runs out. */
+export function fifoAllocation(bills: Expense[], allocs: BrokerAllocation[], amount: number): { billId: string; amount: number }[] {
+  let left = round2(amount)
+  const out: { billId: string; amount: number }[] = []
+  for (const b of ledgerOrder(bills.filter(isBrokerBill))) {
+    if (left <= 0) break
+    const owed = billOutstanding(b, allocs)
+    if (owed <= 0) continue
+    const take = round2(Math.min(owed, left))
+    out.push({ billId: b.id, amount: take })
+    left = round2(left - take)
+  }
+  return out
+}
+
+const twoDecimals = (n: number) => Math.abs(Math.round(n * 100) - n * 100) < 1e-6
+
+/**
+ * Why these allocations of `payment` can't be saved, or null: each to a bill or opening balance of the same broker, once,
+ * more than ₹0 (paise at most); never more than the bill still owes, nor in all more than the payment has left.
+ */
+export function brokerAllocationProblem(all: Expense[], allocs: BrokerAllocation[], payment: Expense, items: { billId: string; amount: number }[]): string | null {
+  if (!isBrokerPayment(payment)) return "Only a payment to the broker can settle bills."
+  const seen = new Set<string>()
+  for (const i of items) {
+    const bill = all.find((x) => x.id === i.billId)
+    if (!bill || !isBrokerBill(bill)) return "Choose bills of this broker to settle."
+    if (textKey(bill.broker) !== textKey(payment.broker)) return `${bill.billNo ? `Bill ${bill.billNo}` : "That bill"} belongs to ${bill.broker || "another broker"}, not ${payment.broker}.`
+    if (seen.has(i.billId)) return "Each bill once in one allocation."
+    seen.add(i.billId)
+    if (!(Number.isFinite(i.amount) && i.amount > 0 && twoDecimals(i.amount))) return "Enter an amount above ₹0.00 for each bill (paise at most)."
+    const owed = billOutstanding(bill, allocs)
+    if (i.amount > owed + 0.005) return `${bill.billNo ? `Bill ${bill.billNo}` : "That bill"} has only ₹${owed.toFixed(2)} outstanding.`
+  }
+  const total = round2(items.reduce((t, i) => t + i.amount, 0))
+  const left = paymentAdvance(payment, allocs)
+  if (total > left + 0.005) return `This payment has only ₹${left.toFixed(2)} not yet allocated.`
+  return null
+}
+
+export interface BrokerAccount {
+  /** The broker as first written (spelling kept); the key ignores case and spacing. */
+  broker: string
+  key: string
+  /** Σ bills + the opening balance. */
+  charges: number
+  /** Σ what was settled on its bills: allocations + Amount Paid recorded on older bills. */
+  settled: number
+  /** Σ payments to the broker. */
+  payments: number
+  outstanding: number
+  advance: number
+}
+
+/** Per broker: charges, settled, payments, outstanding and advance (the Outstanding tab), largest outstanding first. */
+export function brokerAccounts(all: Expense[], allocs: BrokerAllocation[]): BrokerAccount[] {
+  const by = new Map<string, BrokerAccount>()
+  for (const x of all) {
+    if (x.section !== "BROKER") continue
+    const key = textKey(x.broker)
+    const a = by.get(key) ?? { broker: x.broker || "No broker named", key, charges: 0, settled: 0, payments: 0, outstanding: 0, advance: 0 }
+    if (isBrokerBill(x)) {
+      a.charges += x.amount
+      a.settled += x.paidAmount + allocatedToBill(x.id, allocs)
+      a.outstanding += billOutstanding(x, allocs)
+    } else if (isBrokerPayment(x)) {
+      a.payments += x.paidAmount
+      a.advance += paymentAdvance(x, allocs)
+    }
+    by.set(key, a)
+  }
+  return [...by.values()]
+    .map((a) => ({ ...a, charges: round2(a.charges), settled: round2(a.settled), payments: round2(a.payments), outstanding: round2(a.outstanding), advance: round2(a.advance) }))
+    .sort((a, b) => b.outstanding - a.outstanding || a.broker.localeCompare(b.broker))
 }
 
 /**

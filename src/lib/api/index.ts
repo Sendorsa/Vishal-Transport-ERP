@@ -29,14 +29,14 @@ import { cleanName, CREDIT, financialChanges, itemProblem, lineAmounts, masterKe
 import { assignmentIndex, assignmentOn, correctedPeriods, handedOverBy, inferAssignments, isCalendarDate, movedRecords, resolveCustomers, startDateProblem, transferPeriods, type AssignmentPeriod, type AttributedRecords, type MovedRecord, type StartDateProblem } from "@/domain/assignments"
 import { endOfMonthISO, formatDate, formatINR, formatNumber, monthKey, round2, todayISO, formatLitres } from "@/lib/format"
 import { appendAuditEvent, appendAuditReviews, readAuditEvents, readAuditReviews, readCollection, readTargeted, readSettings, runInTransaction, writeCollection, writeSettings } from "@/lib/storage/local-store"
-import type { AdBlueEntry, AdBluePayment, AdBluePurchase, AdBlueVendor, AuditEvent, Broker, CompanyCode, CompanyScope, Expense, ExpenseImportBatch, ExpenseImportItem, ExpenseMonthLock, ExpenseSection, Customer, DieselEntry, Driver, FuelStation, IndustrialSupply, Invoice, NewEntity, TyreInvoice, TyreInvoiceItem, TyreMaster, TyreMasterKind, TyrePayment, TyreTaxType, Payment, PaymentMode, Settings, Tanker, TankerAdjustment, TankerDispense, TankerLoad, TankerTransfer, Trip, Vehicle, VehicleAssignment } from "@/lib/types"
-import { ensureSeeded, exportBackup, loadDemoData, loadEmptyWorkspace, parseBackup, restoreBackup, type BackupFile } from "./bootstrap"
+import type { AdBlueEntry, AdBluePayment, AdBluePurchase, AdBlueVendor, AuditEvent, Broker, BrokerAllocation, CompanyCode, CompanyScope, Expense, ExpenseImportBatch, ExpenseImportItem, ExpenseMonthLock, ExpenseSection, Customer, DieselEntry, Driver, FuelStation, IndustrialSupply, Invoice, NewEntity, TyreInvoice, TyreInvoiceItem, TyreMaster, TyreMasterKind, TyrePayment, TyreTaxType, Payment, PaymentMode, Settings, Tanker, TankerAdjustment, TankerDispense, TankerLoad, TankerTransfer, Trip, Vehicle, VehicleAssignment } from "@/lib/types"
+import { ensureSeeded, expenseRestorePlan, exportBackup, loadDemoData, loadEmptyWorkspace, parseBackup, restoreBackup, type BackupFile } from "./bootstrap"
 import { createLocalRepository, latency, newId, NotFoundError } from "./repository"
 import { ConflictError, pendingVersions, runWithVersions } from "@/lib/versions"
 import { NeedData, requestScope } from "@/lib/request-scope"
 import type { AuditSqlFilter, AuditSqlPage } from "@/lib/server/erp/tables"
 import { cleanWorkspace } from "@/lib/storage/seed"
-import { BROKER_ENTRY_LABEL, EXPENSE_SECTIONS, brokerOutstanding, descriptionOptions, entriesOf, expenseProblems, firstOverpayment, hasValidity, isMonthLocked, monthOf, textKey, type ExpenseInput } from "@/domain/expenses"
+import { BROKER_ENTRY_LABEL, BROKER_PAYMENT_METHODS, EXPENSE_SECTIONS, allocatedFromPayment, allocatedToBill, brokerAllocationProblem, blankExpense, brokerOutstanding, descriptionOptions, entriesOf, expenseProblems, fifoAllocation, hasValidity, isBrokerBill, isBrokerPayment, isMonthLocked, monthOf, paymentAdvance, textKey, type ExpenseInput } from "@/domain/expenses"
 
 export { NotFoundError, ConflictError }
 
@@ -95,6 +95,7 @@ const expenses = createLocalRepository("expenses", "exp") // Expense module (Pha
 const brokers = createLocalRepository("brokers", "brk") // Broker Charges → broker list (Phase 1: browser backend only)
 const expenseMonthLocks = createLocalRepository("expense_month_locks", "eml") // Expense → locked section-months
 const expenseImportBatches = createLocalRepository("expense_import_batches", "imp") // Expense → applied imports (shared database, Dev)
+const brokerAllocations = createLocalRepository("broker_allocations", "bal") // Broker Charges → a payment's part settling a bill (2 Dec 2026)
 const invoices = createLocalRepository("invoices", "inv") // /api/invoices
 const payments = createLocalRepository("payments", "pay") // /api/payments
 
@@ -1236,6 +1237,13 @@ const meta = {
   importBatch: (b: ExpenseImportBatch) => ({ module: "Expense", recordType: "Import batch", recordId: b.id, label: `Expense import · ${b.sourceLabel}`, recordDate: null }),
   expenseMonth: (l: ExpenseMonthLock) => ({ module: "Expense", recordType: "Expense month", recordId: l.id, label: `${l.section ? EXPENSE_SECTIONS[l.section].title : "Expense"} · ${format(parseISO(`${l.month}-01`), "MMMM yyyy")}`, recordDate: `${l.month}-01` }),
   broker: (b: Broker) => ({ module: "Expense", recordType: "Broker", recordId: b.id, label: b.name, recordDate: null }),
+  brokerAllocation: (a: BrokerAllocation, payment: Pick<Expense, "broker" | "date">, bill: Pick<Expense, "entryType" | "billNo" | "date">) => ({
+    module: "Expense",
+    recordType: "Broker allocation",
+    recordId: a.id,
+    label: `${payment.broker} · ${formatINR(a.amount)} of the ${formatDate(payment.date)} payment → ${billName(bill).replace(/^The /, "the ")}`,
+    recordDate: a.date,
+  }),
   tyreMaster: (m: TyreMaster) => ({ module: "Tyre", recordType: TYRE_MASTER_LABEL[m.kind].one, recordId: m.id, label: m.name, recordDate: null }),
   industrial: (x: IndustrialSupply) => ({ module: "Diesel", recordType: "Industrial supply", recordId: x.id, label: `${customerName(x.customerId)} · ${formatDate(x.date)} · ${L(x.litres)} @ ${formatINR(x.rate)} · ${x.purpose} · from ${(x.allocations ?? []).map((a) => `${tankerName(a.tankerId)} ${L(a.litres)}`).join(" + ")}`, recordDate: x.date }),
   adjustment: (a: TankerAdjustment) => ({ module: "Diesel Tanker", recordType: "Tanker stock adjustment", recordId: a.id, label: `${tankerName(a.tankerId)} · ${formatDate(a.date)} · ${a.litres > 0 ? "+" : "−"}${L(Math.abs(a.litres))}`, recordDate: a.date }),
@@ -1282,6 +1290,7 @@ const RECORD_COLLECTION: Record<string, Parameters<typeof readCollection>[0]> = 
   Broker: "brokers",
   "Expense month": "expense_month_locks",
   "Import batch": "expense_import_batches",
+  "Broker allocation": "broker_allocations",
   Supplier: "tyre_masters",
   "Repair type": "tyre_masters",
   "Tyre brand": "tyre_masters",
@@ -1477,7 +1486,7 @@ function assertExpenseSection(section: ExpenseSection) {
 /** An Expense audit event's section, by its record type; none = not one section's record (an Expense month, an import batch). */
 const EXPENSE_EVENT_SECTION: Record<string, ExpenseSection> = {
   "Road tax": "ROAD_TAX", Insurance: "INSURANCE", Fitness: "FITNESS", Fine: "FINE",
-  "Broker charge": "BROKER", "Broker payment": "BROKER", "Broker opening balance": "BROKER", Broker: "BROKER",
+  "Broker charge": "BROKER", "Broker payment": "BROKER", "Broker opening balance": "BROKER", Broker: "BROKER", "Broker allocation": "BROKER",
 }
 
 /** A section's month locked after review: that section's records in it are read-only for every role (owner, 25 Nov 2026). */
@@ -1536,12 +1545,15 @@ function checkExpense(input: ExpenseInput, id?: string, brokerList?: Broker[]): 
     provider: section === "INSURANCE" ? t(input.provider) : "",
     policyNo: section === "INSURANCE" ? t(input.policyNo) : "",
     paymentMode: section === "INSURANCE" || broker ? t(input.paymentMode) : "", // Broker: kept as recorded (older entries); the form no longer asks
-    paymentReference: section === "INSURANCE" || (section === "FINE" && paid) ? t(input.paymentReference) : "",
+    // Broker payments (owner, 2 Dec 2026): the payment's reference / voucher number.
+    paymentReference: section === "INSURANCE" || (section === "FINE" && paid) || (broker && entryType === "PAYMENT") ? t(input.paymentReference) : "",
     paymentStatus: section === "FINE" ? input.paymentStatus : null,
     paymentDate: (section === "FINE" || broker) && paid ? t(input.paymentDate) : "",
     // Fines: the driver from the driver master (owner, 27 Nov 2026). Broker: the credit entry a payment settles.
     driverId: section === "FINE" && typeof input.driverId === "string" && input.driverId ? input.driverId : null,
     billNo: entryType === "CHARGE" ? t(input.billNo) : "",
+    // A bill's Payment Mode (owner, 2 Dec 2026): Paid on Spot or Credit; absent on bills recorded before it existed.
+    ...(entryType === "CHARGE" && (input.settlement === "SPOT" || input.settlement === "CREDIT") ? { settlement: input.settlement } : {}),
     requestId: typeof input.requestId === "string" && input.requestId ? input.requestId : null,
     importBatchId: null, // only the import sets it
     // Road Tax: every save requires the paying company now (expenseProblems), so the entry's company is confirmed.
@@ -1591,18 +1603,50 @@ function checkExpense(input: ExpenseInput, id?: string, brokerList?: Broker[]): 
   return { ...x, customerId }
 }
 
+/** "Bill 0042" / "Opening balance of 01-10-2026" — how a settled entry is named in messages and audit labels. */
+const billName = (x: Pick<Expense, "entryType" | "billNo" | "date">) => (x.entryType === "BROUGHT_FORWARD" ? `The opening balance of ${formatDate(x.date)}` : x.billNo ? `Bill ${x.billNo}` : `The bill of ${formatDate(x.date)}`)
+
 /**
- * Broker Charges (owner, 27 Nov 2026): a broker is never paid more than has been billed — at any date. Checked on the
- * broker's entries as they would be after the change (a new or back-dated payment, a bill made smaller or deleted).
+ * Broker allocations stay true to their bills and payments (owner, 2 Dec 2026; replaces 27 Nov's "never paid more than
+ * billed" — an excess is now an advance): each links a payment and a bill (or opening balance) of the same broker; a bill
+ * is never settled beyond what it owes, a payment never allocated beyond what it paid. Checked on the entries as they
+ * would be after the change. A bill or payment an allocation links can't be deleted (remove the payment first).
  */
-function assertBrokerLedger(next: Expense[], brokers: string[], changed: Expense["entryType"]) {
-  for (const b of [...new Set(brokers.filter(Boolean))]) {
-    const over = firstOverpayment(entriesOf(next, b))
-    if (!over) continue
-    if (changed === "PAYMENT")
-      throw new Error(`${b} had ${formatINR(Math.max(0, round2(over.balance + over.entry.paidAmount)))} outstanding on ${formatDate(over.entry.date)} — a payment can't be more than that.`)
-    throw new Error(`This would leave ${b} paid ${formatINR(-over.balance)} more than billed on ${formatDate(over.entry.date)}. Nothing was saved.`)
+function assertBrokerAllocations(next: Expense[], allocs: BrokerAllocation[] = readCollection("broker_allocations")) {
+  const byId = new Map(next.map((x) => [x.id, x]))
+  for (const a of allocs) {
+    const pay = byId.get(a.paymentId)
+    const bill = byId.get(a.billId)
+    if (!bill) throw new Error("Payments have settled this bill — delete those payments first (their allocations are part of the record). Nothing was saved.")
+    if (!pay) throw new Error("This payment settles bills — it can't go without its allocations. Nothing was saved.")
+    if (!isBrokerPayment(pay) || !isBrokerBill(bill) || textKey(pay.broker) !== textKey(bill.broker)) throw new Error("A bill and the payment settling it stay with the same broker. Nothing was saved.")
   }
+  for (const x of next) {
+    if (isBrokerBill(x) && round2(x.amount - x.paidAmount - allocatedToBill(x.id, allocs)) < -0.005)
+      throw new Error(`${billName(x)} has ${formatINR(allocatedToBill(x.id, allocs))} settled by payments — it can't be less than that. Nothing was saved.`)
+    if (isBrokerPayment(x) && round2(x.paidAmount - allocatedFromPayment(x.id, allocs)) < -0.005)
+      throw new Error(`This payment has ${formatINR(allocatedFromPayment(x.id, allocs))} allocated to bills — it can't be less than that. Nothing was saved.`)
+  }
+}
+
+/** Saves allocations of `payment` (checked by `allocationProblem`), each audited as its own record. */
+async function allocateBrokerPayment(payment: Expense, items: { billId: string; amount: number }[], date: string, requestId: string | null) {
+  const all = readCollection("expenses")
+  const problem = brokerAllocationProblem(all, readCollection("broker_allocations"), payment, items)
+  if (problem) throw new Error(`${problem} Nothing was saved.`)
+  const made: BrokerAllocation[] = []
+  for (const [i, it] of items.entries()) {
+    const bill = all.find((x) => x.id === it.billId)!
+    const a = await brokerAllocations.create({ paymentId: payment.id, billId: it.billId, amount: round2(it.amount), date, requestId: requestId ? `${requestId}:${i}` : null })
+    audit({ action: "CREATED", ...meta.brokerAllocation(a, payment, bill), after: a })
+    made.push(a)
+  }
+  return made
+}
+
+/** A Paid on Spot payment names its method (the form asks for it on every payment; older entries may have none). */
+function assertBrokerPaymentMethod(mode: string) {
+  if (!BROKER_PAYMENT_METHODS.includes(mode)) throw new Error("Choose the payment method (Cash, UPI, NEFT, RTGS, IMPS or Cheque).")
 }
 
 /* ------------------------------------------------------------------ Expense import from a browser backup (Phase 2B, §7) */
@@ -1721,11 +1765,8 @@ async function planExpenseImport(raw: unknown, label: string): Promise<ExpenseIm
     if (x.entryType === "CHARGE" && x.billNo && mine.some((e) => e.entryType === "CHARGE" && e.billNo && textKey(e.billNo) === textKey(x.billNo!))) blocking.push(`Bill ${x.billNo} of ${x.broker} would be recorded twice`)
     if (x.entryType === "BROUGHT_FORWARD" && mine.some((e) => e.entryType === "BROUGHT_FORWARD")) blocking.push(`${x.broker} would have two opening balances`)
   }
+  // A broker paid more than billed is no longer refused (owner, 2 Dec 2026): the excess is an advance with the broker.
   const brokerNames = [...new Set(all.filter((e) => e.section === "BROKER").map((e) => textKey(e.broker)))]
-  for (const k of brokerNames) {
-    const over = firstOverpayment(all.filter((e) => e.section === "BROKER" && textKey(e.broker) === k))
-    if (over) blocking.push(`${over.entry.broker || "A broker"} would be paid ${formatINR(-over.balance)} more than billed on ${formatDate(over.entry.date)}`)
-  }
 
   // Locks: imported after their month's records; one already locked centrally is skipped.
   const today = todayISO().slice(0, 7)
@@ -1810,17 +1851,15 @@ function planRollback(batchId: string): ExpenseRollbackReport & { _byId: Map<str
     else if (snapshot.get(id) && Date.parse(snapshot.get(id)!.updatedAt) !== Date.parse(x.updatedAt)) retainedChanged.push(id)
     else eligible.push(id)
   }
-  // Broker ledger: if removing a broker's eligible entries would leave it overpaid, its bills / openings stay (payments
-  // can always go — removing a payment never overpays).
+  // Broker allocations (owner, 2 Dec 2026): a bill or payment a payment allocation still links stays — its allocation is
+  // recorded history; remove the allocation's payment first. (An overpaid broker is no longer refused: that's an advance.)
   const remove = new Set(eligible)
-  for (const k of [...new Set(eligible.map((id) => byId.get(id)!).filter((x) => x.section === "BROKER").map((x) => textKey(x.broker)))]) {
-    const left = current.filter((e) => e.section === "BROKER" && textKey(e.broker) === k && !remove.has(e.id))
-    if (firstOverpayment(left))
-      for (const x of current.filter((e) => remove.has(e.id) && e.section === "BROKER" && textKey(e.broker) === k && e.entryType !== "PAYMENT")) {
-        remove.delete(x.id)
-        retainedLedger.push(x.id)
-      }
-  }
+  const linked = new Set(readCollection("broker_allocations").flatMap((a) => [a.paymentId, a.billId]))
+  for (const id of eligible)
+    if (linked.has(id)) {
+      remove.delete(id)
+      retainedLedger.push(id)
+    }
   const finalEligible = eligible.filter((id) => remove.has(id))
   const brokersImported = batch.items.filter((i) => i.sourceCollection === "brokers" && i.outcome === "IMPORTED").length
   const locksImported = batch.items.filter((i) => i.sourceCollection === "expense_month_locks" && i.outcome === "IMPORTED").length
@@ -3027,7 +3066,12 @@ export const api = {
      * never a second record, even with `confirmSameDay`; 2. the Phase 1 rules; 3. broker bulk payments only — another
      * payment with the same broker, date and amount needs `confirmSameDay` (PossibleDuplicateError otherwise).
      */
-    create: (input: ExpenseInput, opts: { confirmSameDay?: boolean } = {}) =>
+    /**
+     * Broker Charges (owner, 2 Dec 2026): a bill is Paid on Spot (`spot`: saved with its own payment of the bill's amount
+     * and the allocation settling it — one save, one request id) or Credit (the bill alone, owed); a payment may be
+     * allocated as it is saved (`allocate`: "FIFO" — oldest bill first — or chosen bills); what is left is an advance.
+     */
+    create: (input: ExpenseInput, opts: { confirmSameDay?: boolean; spot?: { date: string; paymentMode: string; paymentReference?: string }; allocate?: "FIFO" | { billId: string; amount: number }[] } = {}) =>
       tx(async () => {
         assertCan("expenses", "create")
         assertExpenseSection(input.section)
@@ -3048,14 +3092,37 @@ export const api = {
         // balances are never added here; the ones recorded stay and can be edited.
         if (input.section === "BROKER" && input.entryType !== "PAYMENT" && input.entryType !== "CHARGE") throw new Error("Record a bill or a payment to the broker.")
         if (input.section === "BROKER" && input.entryType === "CHARGE" && Number(input.paidAmount)) throw new Error("A bill records what's owed — record money paid to the broker with Add Payment.")
-        const data = checkExpense(input)
+        const bill = input.section === "BROKER" && input.entryType === "CHARGE"
+        if (opts.spot && !bill) throw new Error("Only a bill can be paid on the spot.")
+        if (opts.allocate && !(input.section === "BROKER" && input.entryType === "PAYMENT")) throw new Error("Only a payment to the broker settles bills.")
+        if (bill && input.settlement === "SPOT" && !opts.spot) throw new Error("Paid on Spot: enter the payment's date and method.")
+        // The form always states the Payment Mode; a caller that doesn't (an import, older code) leaves it unstated.
+        const data = checkExpense(bill && opts.spot ? { ...input, settlement: "SPOT" } : input)
         assertExpenseMonthOpen(data.section, data.date)
         assertMonthEditable(data.date)
-        if (data.section === "BROKER") assertBrokerLedger([...readCollection("expenses"), { ...data, id: "new", createdAt: "9999", updatedAt: "9999" }], [data.broker], data.entryType)
         const twin = samePaymentAs(data)
         if (twin && !opts.confirmSameDay) throw new PossibleDuplicateError({ id: twin.id, label: `a payment of ${formatINR(twin.paidAmount)} to ${twin.broker} on ${formatDate(twin.date)}` })
         const after = await expenses.create(data)
         audit({ action: "CREATED", ...meta.expense(after), after })
+        if (opts.spot) {
+          // Paid on Spot: exactly one payment — the bill's amount — and its allocation to this bill, in the same save.
+          const date = typeof opts.spot.date === "string" ? opts.spot.date.trim() : ""
+          if (!isCalendarDate(date)) throw new Error("Enter the payment date.")
+          if (date < after.date) throw new Error("A bill can't be paid before its bill date.")
+          if (date > todayISO()) throw new Error("A payment can't be dated in the future.")
+          assertExpenseMonthOpen("BROKER", date)
+          assertMonthEditable(date)
+          assertBrokerPaymentMethod(opts.spot.paymentMode)
+          const pay = await expenses.create(
+            checkExpense({ ...blankExpense("BROKER", date), entryType: "PAYMENT", broker: after.broker, operatingCompany: after.operatingCompany, companyCode: after.companyCode, paidAmount: after.amount, paymentDate: date, paymentMode: opts.spot.paymentMode, paymentReference: opts.spot.paymentReference ?? "", remarks: `Paid on the spot — ${billName(after).replace(/^The /, "the ")}` })
+          )
+          audit({ action: "CREATED", ...meta.expense(pay), after: pay, note: `Paid on the spot with ${billName(after).replace(/^The /, "the ")}` })
+          await allocateBrokerPayment(pay, [{ billId: after.id, amount: after.amount }], date, null)
+        }
+        if (opts.allocate) {
+          const items = opts.allocate === "FIFO" ? fifoAllocation(entriesOf(readCollection("expenses"), after.broker), readCollection("broker_allocations"), after.paidAmount) : opts.allocate
+          if (items.length) await allocateBrokerPayment(after, items, after.date, after.requestId ?? null)
+        }
         return after
       }),
     update: (id: string, input: ExpenseInput, reason?: string, opts: { confirmSameDay?: boolean } = {}) =>
@@ -3073,7 +3140,10 @@ export const api = {
         const data = checkExpense(input, id)
         assertExpenseMonthOpen(data.section, data.date)
         assertMonthEditable(data.date)
-        if (data.section === "BROKER") assertBrokerLedger(readCollection("expenses").map((e) => (e.id === id ? { ...e, ...data } : e)), [before.broker, data.broker], data.entryType)
+        // A bill's Payment Mode is fixed once saved (an edit never adds or changes a payment); allocations stay true.
+        if (before.settlement) data.settlement = before.settlement
+        else delete data.settlement
+        if (data.section === "BROKER") assertBrokerAllocations(readCollection("expenses").map((e) => (e.id === id ? { ...e, ...data } : e)))
         const twin = samePaymentAs(data, id)
         if (twin && !opts.confirmSameDay) throw new PossibleDuplicateError({ id: twin.id, label: `a payment of ${formatINR(twin.paidAmount)} to ${twin.broker} on ${formatDate(twin.date)}` })
         // An edit keeps the record's own request id and import batch (they describe how it was created).
@@ -3093,9 +3163,46 @@ export const api = {
         assertExpenseSection(before.section)
         assertExpenseMonthOpen(before.section, before.date)
         assertMonthEditable(before.date)
-        if (before.section === "BROKER") assertBrokerLedger(readCollection("expenses").filter((e) => e.id !== id), [before.broker], before.entryType)
+        if (isBrokerPayment(before)) {
+          // A payment goes with its allocations — each one's DELETED event keeps it in the history (2 Dec 2026).
+          for (const a of readCollection("broker_allocations").filter((x) => x.paymentId === id)) {
+            const bill = readCollection("expenses").find((x) => x.id === a.billId)
+            await brokerAllocations.remove(a.id)
+            audit({ action: "DELETED", ...meta.brokerAllocation(a, before, bill ?? { entryType: "CHARGE", billNo: "", date: a.date }), before: a, reason: reason.trim() })
+          }
+        }
+        if (before.section === "BROKER") assertBrokerAllocations(readCollection("expenses").filter((e) => e.id !== id))
         await expenses.remove(id)
         audit({ action: "DELETED", ...meta.expense(before), before, reason: reason.trim() })
+      }),
+  },
+
+  /**
+   * Broker Charges → allocations (owner, 2 Dec 2026): which payments settled which bills. Read with Broker Charges (EMP 1
+   * too); a payment's unallocated part (an advance, or a payment recorded before 2 Dec 2026) can be allocated later —
+   * FIFO or to chosen bills — as new records, never by changing the payment. Allocations go only with their payment.
+   */
+  brokerAllocations: {
+    list: async () => {
+      if (!expenseSectionAllowed(currentRole(), "BROKER")) throw new PermissionError("Your role can't view broker payments.")
+      await latency()
+      return brokerAllocations.list()
+    },
+    create: (paymentId: string, allocate: "FIFO" | { billId: string; amount: number }[], requestId?: string) =>
+      tx(async () => {
+        assertCan("expenses", "create")
+        assertExpenseSection("BROKER")
+        const rid = typeof requestId === "string" && requestId ? requestId : null
+        const done = rid ? readCollection("broker_allocations").filter((a) => a.requestId?.startsWith(`${rid}:`)) : []
+        if (done.length) return done // a retry of a save that already happened: nothing new
+        const payment = readCollection("expenses").find((x) => x.id === paymentId)
+        if (!payment || !isBrokerPayment(payment)) throw new NotFoundError("Broker payment", paymentId)
+        const date = todayISO()
+        assertExpenseMonthOpen("BROKER", date)
+        assertMonthEditable(date)
+        const items = allocate === "FIFO" ? fifoAllocation(entriesOf(readCollection("expenses"), payment.broker), readCollection("broker_allocations"), paymentAdvance(payment, readCollection("broker_allocations"))) : allocate
+        if (!items.length) throw new Error(`${payment.broker} has no bill outstanding to settle. Nothing was saved.`)
+        return allocateBrokerPayment(payment, items, date, rid)
       }),
   },
 
@@ -4002,15 +4109,29 @@ export const api = {
      * Replaces all data with a backup or prepared import file — Owner and Dev only (it overwrites everything).
      * Validated first; atomic (`tx`): if it doesn't fit in storage or anything fails, the old data stays.
      */
-    restoreBackup: (raw: unknown, fileName: string) =>
+    /** What a restore would do to this browser's Expense data (counts, records the file lacks, missing links). Read only. */
+    async restorePlan(raw: unknown) {
+      await latency()
+      assertNotShared("Restore from file")
+      assertDataAdmin("restore a backup")
+      return expenseRestorePlan(parseBackup(raw))
+    },
+    /**
+     * `expenses` (owner, 2 Dec 2026): the file's Expense data replaces this browser's too — e.g. a Dev export of the
+     * shared database — after `restorePlan`; `confirmLocalOnly` = the number of local-only Expense records shown there.
+     */
+    restoreBackup: (raw: unknown, fileName: string, opts: { expenses?: { confirmLocalOnly: number } } = {}) =>
       tx(async () => {
         await latency()
         assertNotShared("Restore from file")
         assertDataAdmin("restore a backup")
+        if (opts.expenses && !can(currentRole(), "expenses", "create")) throw new PermissionError("Your role can't restore Expense data.")
         const file = parseBackup(raw)
-        restoreBackup(file)
-        const counts = (["customers", "vehicles", "fuel_stations", "diesel_entries", "tanker_loads", "payments"] as const).map((k) => `${(file.collections[k] ?? []).length} ${k.replace("_", " ")}`).join(", ")
-        audit({ action: "DATA_RESET", module: "System", recordType: "Data", recordId: "workspace", label: `All data replaced from ${fileName}${file.label ? ` (${file.label})` : ""}: ${counts}` })
+        restoreBackup(file, opts)
+        const counts = (["customers", "vehicles", "fuel_stations", "diesel_entries", "tanker_loads", "payments", ...(opts.expenses ? (["expenses", "brokers", "broker_allocations"] as const) : [])] as const)
+          .map((k) => `${(file.collections[k] ?? []).length} ${k.replace(/_/g, " ")}`)
+          .join(", ")
+        audit({ action: "DATA_RESET", module: "System", recordType: "Data", recordId: "workspace", label: `All data replaced from ${fileName}${file.label ? ` (${file.label})` : ""}${opts.expenses ? " — Expense included" : ""}: ${counts}` })
         return file
       }),
     resetDemoData: () =>

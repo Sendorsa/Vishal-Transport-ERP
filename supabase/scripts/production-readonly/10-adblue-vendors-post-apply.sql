@@ -76,7 +76,9 @@ from (values
         (case when to_regclass('core.vehicle_company_periods') is not null then 'core.vehicle_company_periods=owner/dev + audited edit' end),
         -- Expense (20261128000000): once applied
         (case when to_regclass('expense.entries') is not null then 'expense.entries=owner/dev' end),
-        (case when to_regclass('expense.entry_vehicles') is not null then 'expense.entry_vehicles=owner/dev + audited edit' end)
+        (case when to_regclass('expense.entry_vehicles') is not null then 'expense.entry_vehicles=owner/dev + audited edit' end),
+        -- Broker allocations (20261202000000): once applied — deleted only with their payment (Owner / Dev)
+        (case when to_regclass('expense.broker_allocations') is not null then 'expense.broker_allocations=owner/dev' end)
       ) as e(x) where x is not null),
       (select string_agg(t || '=' || c, '; ' order by t) from cls)),
   (11, 'CHECK', 'tables an Employee or AdBlue profile could delete from outside an audited edit', 'none',

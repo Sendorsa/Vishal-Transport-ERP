@@ -49,6 +49,7 @@ const STORAGE_NAME: Record<CollectionKey, string> = {
   brokers: "brokers",
   expense_month_locks: "expenseMonthLocks",
   expense_import_batches: "expenseImportBatches",
+  broker_allocations: "brokerAllocations",
   adblue_payments: "adBluePayments",
   invoices: "invoices",
   payments: "payments",
@@ -79,6 +80,7 @@ export const COLLECTION_KEYS: CollectionKey[] = [
   "brokers",
   "expense_month_locks",
   "expense_import_batches",
+  "broker_allocations",
   "adblue_payments",
   "invoices",
   "payments",
@@ -218,7 +220,7 @@ export const AUDIT_REVIEWS_KEY = `${STORAGE_PREFIX}auditReviews`
  * Keys that survive data resets: the audit trail and the Owner's reviews of it — and, since Phase 2B (owner, 27 Nov
  * 2026), this browser's Expense data: Clear all data, Restore from file and Load demo data never delete it (C-7).
  */
-const KEPT_KEYS = new Set([AUDIT_KEY, AUDIT_REVIEWS_KEY, ...["expenses", "brokers", "expenseMonthLocks", "expenseImportBatches"].map((k) => `${STORAGE_PREFIX}${k}`)])
+const KEPT_KEYS = new Set([AUDIT_KEY, AUDIT_REVIEWS_KEY, ...["expenses", "brokers", "expenseMonthLocks", "expenseImportBatches", "brokerAllocations"].map((k) => `${STORAGE_PREFIX}${k}`)])
 
 /** The Owner's reviews of deletion events, oldest first. */
 export function readAuditReviews(): AuditReview[] {

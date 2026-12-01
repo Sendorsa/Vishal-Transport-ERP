@@ -260,6 +260,12 @@ export interface Expense extends BaseEntity {
   /** Broker bill (CHARGE): the bill / invoice number, "" = none on the bill (owner, 27 Nov 2026). */
   billNo?: string
   /**
+   * Broker bill (CHARGE) — Payment Mode (owner, 2 Dec 2026): SPOT = paid on the spot (saved with its own payment and the
+   * allocation settling it, all at once); CREDIT = pay later (owed until payments are allocated to it). null / absent =
+   * recorded before 2 Dec 2026 (not stated): its status comes from what is allocated to it, never assumed.
+   */
+  settlement?: "SPOT" | "CREDIT" | null
+  /**
    * Idempotency key of the create that saved this entry (Phase 2B): one per form submission, re-sent on retry — a second
    * call with the same key returns this record instead of saving another. null on imported and older records.
    */
@@ -307,6 +313,23 @@ export interface ExpenseImportItem {
   outcome: "IMPORTED" | "ALREADY_PRESENT" | "CONFLICT" | "REJECTED" | "SKIPPED"
   targetId: string | null
   reason: string
+}
+
+/**
+ * Broker Charges (owner, 2 Dec 2026): part of a payment to a broker settling one bill (or the broker's opening balance).
+ * Its own record — saving or removing one never changes the payment or the bill. A payment's unallocated part is an
+ * advance with the broker; a bill's outstanding = amount − Amount Paid recorded on an older bill − its allocations.
+ */
+export interface BrokerAllocation extends BaseEntity {
+  /** The payment (Expense, Broker Charges, PAYMENT) the money comes from. */
+  paymentId: string
+  /** The bill (CHARGE) or opening balance (BROUGHT_FORWARD) it settles — the same broker's. */
+  billId: string
+  amount: number
+  /** The day it was allocated: the payment's date when saved with it, the day it was made when allocated later. */
+  date: string
+  /** Idempotency key of the save that made it (a retry never allocates twice). */
+  requestId?: string | null
 }
 
 /**
@@ -976,6 +999,7 @@ export interface CollectionMap {
   brokers: Broker
   expense_month_locks: ExpenseMonthLock
   expense_import_batches: ExpenseImportBatch
+  broker_allocations: BrokerAllocation
   month_locks: MonthLock
   invoices: Invoice
   payments: Payment

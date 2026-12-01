@@ -77,7 +77,7 @@ async function main() {
   const { runInDatabase, changesSince } = await import("./engine")
   const { api, ConflictError, PossibleDuplicateError } = await import("@/lib/api")
   const { todayISO } = await import("@/lib/format")
-  const { blankExpense, brokerOutstanding } = await import("@/domain/expenses")
+  const { blankExpense, brokerOutstanding, billOutstanding, paymentAdvance, billStatus } = await import("@/domain/expenses")
 
   /* ---------------------------------------------------------------- T-1.1 / T-1.3 the migration, its preflight and post-apply */
   // Order: …20261121 → 24 preflight → 20261127 (Driver master) → 25 post-apply → 27 preflight → 20261128 (Expense) → 28.
@@ -282,7 +282,7 @@ async function main() {
   assert.deepEqual((await ev(r1.id)).map((r) => r.vehicle_id), [v2.id])
   await assert.rejects(as(DEV, () => api.expenses.update(r1.id, { ...r1Now, remarks: "stale" }), true, { [r1.id]: r1Now.updatedAt }), (e) => e instanceof ConflictError, "a stale version is refused")
   void r1e
-  // T-2.4 failure injection: a deferred guard failing at COMMIT leaves nothing (overpayment).
+  // T-2.4 failure injection: a deferred guard failing at COMMIT leaves nothing (overpayment — refused by the database until 20261202000000).
   const countAll = async () => ((await sqlAs(null, `select (select count(*) from expense.entries)::int e, (select count(*) from expense.entry_vehicles)::int v, (select count(*) from audit.events where module = 'Expense')::int a`))[0] as { e: number; v: number; a: number })
   const c0 = await countAll()
   await assert.rejects(sqlAs(DEV, `insert into audit.events (actor_kind, actor_user_id, actor_role, action, module, record_type, record_id) values ('SESSION', '${P.DEV}', 'DEV', 'CREATED', 'Expense', 'Broker payment', 'exp_inject000001');
@@ -320,7 +320,9 @@ async function main() {
   await assert.rejects(as(DEV, () => api.expenses.create(pay({ paidAmount: 999, requestId: k4 }), { confirmSameDay: true })), /already saved with different values/)
   await as(DEV, () => api.expenses.create(pay({ paidAmount: 3000, date: "2026-10-11", paymentDate: "2026-10-11", requestId: rid() })))
   assert.equal(brokerOutstanding(await expenses(), "ABC Bunk Broker"), 1000, "T-4.7 another date: no confirmation")
-  await assert.rejects(as(DEV, () => api.expenses.create(pay({ paidAmount: 3000, date: "2026-10-11", paymentDate: "2026-10-11", requestId: rid() }), { confirmSameDay: true })), /a payment can't be more than that/, "T-4.8 confirmed but overpaying: refused")
+  // T-4.8: before 20261202000000 the database still refuses paying more than billed (the API allows it since 2 Dec 2026 —
+  // an advance; tested with the migration below).
+  await assert.rejects(as(DEV, () => api.expenses.create(pay({ paidAmount: 3000, date: "2026-10-11", paymentDate: "2026-10-11", requestId: rid() }), { confirmSameDay: true })), /more than billed/, "T-4.8 confirmed but overpaying: refused by the database before 20261202000000")
   for (const x of [rt({ requestId: rid() }), rt({ requestId: rid() })]) await as(DEV, () => api.expenses.create(x))
   await as(DEV, () => api.expenses.create(base("BROKER", { entryType: "CHARGE", broker: "ABC Bunk Broker", billNo: "", description: "Same bill text", amount: 70, date: "2026-10-12", requestId: rid() })))
   await as(DEV, () => api.expenses.create(base("BROKER", { entryType: "CHARGE", broker: "ABC Bunk Broker", billNo: "", description: "Same bill text", amount: 70, date: "2026-10-12", requestId: rid() })))
@@ -521,7 +523,8 @@ async function main() {
     // their existing headers (not changed by Phase 2B).
     if (/expense/i.test(text)) assert.match(text, /^-- (READ-ONLY\.|DESTRUCTIVE —)/, `${name}: first line states READ-ONLY or DESTRUCTIVE`)
     const code = text.replace(/--[^\n]*/g, "")
-    assert.ok(!/(insert\s+into|update|delete\s+from|truncate|alter\s+table|drop\s+\w+)\s+expense\./i.test(code), `${name}: never writes expense.*`)
+    // (13 undoes the schema 20261202000000 added — a table and a column — and refuses while either holds anything.)
+    if (name !== "13-rollback-broker-allocations.sql") assert.ok(!/(insert\s+into|update|delete\s+from|truncate|alter\s+table|drop\s+\w+)\s+expense\./i.test(code), `${name}: never writes expense.*`)
     if (text.startsWith("-- READ-ONLY.") && name !== "02-backup-business-data.sql") {
       const statements = code.replace(/'(?:[^']|'')*'/g, "''") // words inside string literals (labels, messages) aren't statements
       assert.ok(!/\b(insert\s+into|update\s+\w+\.\w+\s+set|delete\s+from|truncate|alter\s+table|drop\s+(table|schema|function|policy)|create\s+(table|schema|policy)|grant|revoke)\b/i.test(statements), `${name}: no data or schema statement`)
@@ -826,6 +829,95 @@ async function main() {
     await edb.exec("rollback").catch(() => undefined)
     assert.ok(JSON.parse(await perms()).some((r: { role: string }) => r.role === "EMP1"), "…and changes nothing")
     await edb.close()
+  }
+
+  /* ---------------------------------------------------------------- Broker credit management (owner, 2 Dec 2026): 20261202000000 */
+  {
+    const mig = readFileSync(new URL("20261202000000_broker_allocations.sql", MIG), "utf8")
+    await db.exec(mig)
+    await assert.rejects(db.exec(mig), /already exist/, "a second run stops")
+    await db.exec("rollback").catch(() => undefined)
+    const E1 = who("EMP1", "EMP1", "Emp One")
+    const BR = "Credit Broker"
+    await as(DEV, () => api.brokers.create(BR))
+    const bb = (x: Partial<Expense>) => base("BROKER", { entryType: "CHARGE", broker: BR, description: "Bill", requestId: rid(), ...x })
+    const pp = (x: Partial<Expense>) => base("BROKER", { entryType: "PAYMENT", broker: BR, paymentMode: "UPI", paymentDate: today, requestId: rid(), ...x })
+    const allocs = () => read(DEV, () => api.brokerAllocations.list())
+    const now = async (id: string) => (await expenses()).find((x) => x.id === id)!
+    // Credit bills: no payment, outstanding in full.
+    const b1 = await as(DEV, () => api.expenses.create(bb({ billNo: "C-1", amount: 1000, settlement: "CREDIT", date: "2026-10-05" })))
+    const b2 = await as(E1, () => api.expenses.create(bb({ billNo: "C-2", amount: 500, settlement: "CREDIT" })))
+    assert.deepEqual([(await now(b1.id)).settlement, (await now(b2.id)).settlement, (await allocs()).length], ["CREDIT", "CREDIT", 0], "B-1 Credit bills: saved as Credit, no payment, no allocation")
+    // Paid on Spot: exactly one payment (the bill's amount) and its allocation — one save, each audited.
+    const n0 = (await expenses()).length
+    const b3 = await as(E1, () => api.expenses.create(bb({ billNo: "S-1", amount: 300, settlement: "SPOT" }), { spot: { date: today, paymentMode: "Cash", paymentReference: "V-9" } }))
+    const spotPays = (await expenses()).filter((x) => x.entryType === "PAYMENT" && x.broker === BR)
+    assert.deepEqual([(await expenses()).length - n0, spotPays.length, spotPays[0].paidAmount, spotPays[0].paymentMode, spotPays[0].paymentReference], [2, 1, 300, "Cash", "V-9"], "B-2 Spot bill: the bill and exactly one payment of its amount")
+    let A = await allocs()
+    assert.deepEqual(A.map((a) => [a.paymentId, a.billId, a.amount]), [[spotPays[0].id, b3.id, 300]], "…allocated to it")
+    assert.deepEqual([billStatus(await now(b3.id), A), (await now(b3.id)).settlement], ["PAID", "SPOT"], "…the bill Paid")
+    const spotEvents = (await sqlAs(null, `select record_type r, actor_role::text a from audit.events where record_id in ('${b3.id}', '${spotPays[0].id}', '${A[0].id}') and action = 'CREATED' order by r`)) as { r: string; a: string }[]
+    assert.deepEqual(spotEvents.map((e) => [e.r, e.a]), [["Broker allocation", "EMP1"], ["Broker charge", "EMP1"], ["Broker payment", "EMP1"]], "…three CREATED events, EMP 1's account")
+    assert.equal(((await sqlAs(E1, `select count(*)::int n from audit.events where record_id = '${A[0].id}'`))[0] as { n: number }).n, 1, "…EMP 1 sees the allocation's event (RLS)")
+    // FIFO: oldest bill first; partial settlement; the rest an advance.
+    const p1 = await as(DEV, () => api.expenses.create(pp({ paidAmount: 1200 }), { allocate: "FIFO" }))
+    A = await allocs()
+    assert.deepEqual(A.filter((a) => a.paymentId === p1.id).map((a) => [a.billId, a.amount]).sort((x, y) => Number(y[1]) - Number(x[1])), [[b1.id, 1000], [b2.id, 200]], "B-3 FIFO: C-1 in full, then 200 of C-2")
+    assert.deepEqual([billStatus(await now(b1.id), A), billStatus(await now(b2.id), A), billOutstanding(await now(b2.id), A), paymentAdvance(await now(p1.id), A)], ["PAID", "PARTIAL", 300, 0], "…C-2 Partial, 300 left")
+    const p2 = await as(DEV, () => api.expenses.create(pp({ paidAmount: 600 }), { allocate: "FIFO" }))
+    A = await allocs()
+    assert.deepEqual([billOutstanding(await now(b2.id), A), paymentAdvance(await now(p2.id), A)], [0, 300], "B-4 paying more than owed: saved, the excess (300) an advance — the database agrees")
+    // Manual allocation later (a payment's advance), idempotent by request id; never beyond the bill or the payment.
+    const b4 = await as(DEV, () => api.expenses.create(bb({ billNo: "C-3", amount: 250, settlement: "CREDIT" })))
+    const k = rid()
+    await assert.rejects(as(DEV, () => api.brokerAllocations.create(p2.id, [{ billId: b4.id, amount: 251 }], rid())), /only ₹250\.00 outstanding/, "B-5 not beyond the bill")
+    await assert.rejects(as(DEV, () => api.brokerAllocations.create(p1.id, [{ billId: b4.id, amount: 10 }], rid())), /only ₹0\.00 not yet allocated/, "…nor beyond the payment")
+    await assert.rejects(as(DEV, () => api.brokerAllocations.create(spotPays[0].id, [{ billId: bill.id, amount: 10 }], rid())), /belongs to ABC Bunk Broker/, "…nor another broker's bill")
+    const made = await as(E1, () => api.brokerAllocations.create(p2.id, [{ billId: b4.id, amount: 200 }], k))
+    assert.equal((await as(E1, () => api.brokerAllocations.create(p2.id, [{ billId: b4.id, amount: 200 }], k)))[0].id, made[0].id, "B-6 the same request again: nothing new")
+    A = await allocs()
+    assert.deepEqual([billStatus(await now(b4.id), A), paymentAdvance(await now(p2.id), A), A.length], ["PARTIAL", 100, 5], "…C-3 Partial, advance 100")
+    // The database itself (API bypassed): over-allocation, cross-broker, no audit event — refused at COMMIT.
+    const evA = (id: string) => `insert into audit.events (actor_kind, actor_user_id, actor_role, action, module, record_type, record_id) values ('SESSION', '${P.DEV}', 'DEV', 'CREATED', 'Expense', 'Broker allocation', '${id}');`
+    await assert.rejects(sqlAs(DEV, `${evA("bal_raw000000001")} insert into expense.broker_allocations (id, payment_id, bill_id, amount, date) values ('bal_raw000000001', '${p2.id}', '${b4.id}', 100.01, '${today}')`), /beyond/, "B-7 RLS session: a bill not settled beyond what it owes")
+    await assert.rejects(sqlAs(DEV, `${evA("bal_raw000000002")} insert into expense.broker_allocations (id, payment_id, bill_id, amount, date) values ('bal_raw000000002', '${p2.id}', '${bill.id}', 1, '${today}')`), /same broker/, "…nor another broker's bill")
+    await assert.rejects(sqlAs(DEV, `insert into expense.broker_allocations (id, payment_id, bill_id, amount, date) values ('bal_raw000000003', '${p2.id}', '${b4.id}', 1, '${today}')`), /audit/i, "…nor without its audit event")
+    assert.deepEqual(await sqlAs(EMP, `select count(*)::int n from expense.broker_allocations`), [{ n: 0 }], "RLS: the Employee reads no allocation")
+    await assert.rejects(read(EMP, () => api.brokerAllocations.list()), /can't view/, "…nor through the API")
+    assert.equal((await allocs()).length, 5, "…nothing written")
+    // Edits never change a payment or allocation; a bill / payment can't drop below what's allocated; a linked bill can't be deleted.
+    const b1now = await now(b1.id)
+    await assert.rejects(as(DEV, () => api.expenses.update(b1.id, { ...b1now, amount: 999 }), true, { [b1.id]: b1now.updatedAt }), /settled by payments/, "B-8 a bill never below its allocations")
+    await as(DEV, () => api.expenses.update(b1.id, { ...b1now, description: "Edited text", settlement: "SPOT" } as never), true, { [b1.id]: b1now.updatedAt })
+    assert.deepEqual([(await now(b1.id)).settlement, (await now(p1.id)).paidAmount, (await allocs()).length], ["CREDIT", 1200, 5], "…a bill edit keeps its Payment Mode and touches no payment")
+    const p1now = await now(p1.id)
+    await assert.rejects(as(DEV, () => api.expenses.update(p1.id, { ...p1now, paidAmount: 1199 }), true, { [p1.id]: p1now.updatedAt }), /allocated to bills/, "…a payment never below its allocations")
+    await assert.rejects(as(DEV, () => api.expenses.remove(b1.id, "Mistake")), /delete those payments first/, "…a settled bill can't be deleted")
+    // Delete: a payment goes with its allocations (Owner / Dev, reason; each audited); EMP 1 deletes nothing.
+    await assert.rejects(as(E1, () => api.expenses.remove(p1.id, "Mistake")), /can't delete/, "B-9 EMP 1 deletes no payment")
+    await as(DEV, () => api.expenses.remove(p1.id, "Entered twice"))
+    A = await allocs()
+    assert.deepEqual([A.some((a) => a.paymentId === p1.id), billStatus(await now(b1.id), A), billOutstanding(await now(b2.id), A)], [false, "CREDIT", 200], "…its allocations gone: C-1 Credit again, C-2 owes 200")
+    assert.equal(((await sqlAs(null, `select count(*)::int n from audit.events where record_type = 'Broker allocation' and action = 'DELETED' and reason = 'Entered twice'`))[0] as { n: number }).n, 2, "…two allocation DELETED events with the reason")
+    // The month lock applies to allocations as to entries.
+    await as(DEV, () => api.expenseMonths.lock("BROKER", today.slice(0, 7)))
+    await assert.rejects(as(E1, () => api.brokerAllocations.create(p2.id, "FIFO", rid())), /is locked/, "B-10 a locked Broker month: no allocation")
+    await assert.rejects(sqlAs(null, `${evA("bal_raw000000004")} insert into expense.broker_allocations (id, payment_id, bill_id, amount, date) values ('bal_raw000000004', '${p2.id}', '${b1.id}', 1, '${today}')`), /locked/i, "…not even from the SQL Editor")
+    // 13 refuses while allocations exist.
+    await assert.rejects(db.exec(readFileSync(new URL("13-rollback-broker-allocations.sql", SCRIPTS), "utf8")), /allocations or bills with a Payment Mode exist/, "13 refuses while allocations exist")
+    await db.exec("rollback").catch(() => undefined)
+  }
+  {
+    // 13-rollback-broker-allocations.sql on a separate database: exactly the state before 20261202000000; applies again.
+    const xdb = await freshDb((f) => f < "20261202")
+    const xrun = async (sql: string) => (await xdb.exec(sql)).at(-1)?.rows as never[]
+    const s0 = await dbState(xrun)
+    const mig = readFileSync(new URL("20261202000000_broker_allocations.sql", MIG), "utf8")
+    await xdb.exec(mig)
+    await xdb.exec(readFileSync(new URL("13-rollback-broker-allocations.sql", SCRIPTS), "utf8"))
+    assert.equal(await dbState(xrun), s0, "13: exactly the state before 20261202000000 (the old broker guard back)")
+    await xdb.exec(mig)
+    await xdb.close()
   }
 
   const version = ((await db.exec("select current_setting('server_version') v"))[0].rows[0] as { v: string }).v

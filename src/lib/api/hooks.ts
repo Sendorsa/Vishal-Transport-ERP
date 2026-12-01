@@ -12,7 +12,7 @@ import { PossibleDuplicateError } from "./index"
 import { withVersions } from "@/lib/versions"
 import { useCan, useCompanyScope, useRole, useToday } from "@/lib/app-state"
 import { canEditMonth, monthLockInfo } from "@/domain/month-lock"
-import { canSetMonthLock } from "@/lib/permissions"
+import { canSetMonthLock, expenseSectionAllowed } from "@/lib/permissions"
 import { todayISO } from "@/lib/format"
 import { scopeDataset, type Dataset } from "@/domain/analytics"
 import { withRuns } from "@/domain/adblue"
@@ -49,6 +49,7 @@ export const queryKeys = {
   brokers: ["brokers"] as const,
   expense_month_locks: ["expense_month_locks"] as const,
   expense_import_batches: ["expense_import_batches"] as const,
+  broker_allocations: ["broker_allocations"] as const,
   adblue_payments: ["adblue_payments"] as const,
   invoices: ["invoices"] as const,
   payments: ["payments"] as const,
@@ -76,7 +77,7 @@ const MODULE_KEYS: Record<string, (keyof typeof queryKeys)[]> = {
   Settings: ["settings"],
   "Month Lock": ["month_locks"],
   Tyre: ["tyre_invoices", "tyre_masters", "tyre_payments"],
-  Expense: ["expenses", "brokers", "expense_month_locks", "expense_import_batches"],
+  Expense: ["expenses", "brokers", "expense_month_locks", "expense_import_batches", "broker_allocations"],
   // A data reset (DATA_RESET, e.g. the Production go-live reset script) can change every collection.
   System: Object.keys(queryKeys) as (keyof typeof queryKeys)[],
 }
@@ -506,11 +507,14 @@ export function useAdminAction() {
 /** The full backup file, for download (one-off read, not cached). */
 export const fetchBackup = () => api.admin.exportBackup()
 
+/** What a restore would do to this browser's Expense data (one-off read when a file is picked). */
+export const fetchRestorePlan = (data: unknown) => api.admin.restorePlan(data)
+
 /** Replaces all data from a backup / prepared import file (Owner and Dev; refused in the API for others). */
 export function useRestoreBackup() {
   const qc = useQueryClient()
   return useMutation({
-    mutationFn: ({ data, fileName }: { data: unknown; fileName: string }) => api.admin.restoreBackup(data, fileName),
+    mutationFn: ({ data, fileName, expenses }: { data: unknown; fileName: string; expenses?: { confirmLocalOnly: number } }) => api.admin.restoreBackup(data, fileName, expenses ? { expenses } : {}),
     onSuccess: () => qc.invalidateQueries(),
     onError,
   })
@@ -877,11 +881,26 @@ export function useExpenses() {
 export function useSaveExpense() {
   const invalidate = useInvalidate()
   return useMutation({
-    mutationFn: ({ id, data, reason, version, confirmSameDay }: { id?: string; data: ExpenseInput; reason?: string; version?: string; confirmSameDay?: boolean }) =>
-      v(id, version, () => (id ? api.expenses.update(id, data, reason, { confirmSameDay }) : api.expenses.create(data, { confirmSameDay }))),
-    onSuccess: () => invalidate("expenses"),
+    mutationFn: ({ id, data, reason, version, confirmSameDay, spot, allocate }: { id?: string; data: ExpenseInput; reason?: string; version?: string; confirmSameDay?: boolean } & Pick<Parameters<typeof api.expenses.create>[1] & object, "spot" | "allocate">) =>
+      v(id, version, () => (id ? api.expenses.update(id, data, reason, { confirmSameDay }) : api.expenses.create(data, { confirmSameDay, spot, allocate }))),
+    onSuccess: () => invalidate("expenses", "broker_allocations"),
     // A second identical broker payment (PossibleDuplicateError) is answered by the payment dialog's own confirmation.
     onError: (e: unknown) => (e instanceof PossibleDuplicateError ? undefined : onError(e)),
+  })
+}
+
+/** Broker Charges → which payments settled which bills (2 Dec 2026); Broker Charges viewers only. */
+export function useBrokerAllocations() {
+  const [role] = useRole()
+  return useQuery({ queryKey: queryKeys.broker_allocations, queryFn: () => api.brokerAllocations.list(), enabled: expenseSectionAllowed(role, "BROKER") })
+}
+/** Allocate a payment's unallocated part (an advance) — FIFO or to chosen bills; one request id per dialog. */
+export function useAllocateBrokerPayment() {
+  const invalidate = useInvalidate()
+  return useMutation({
+    mutationFn: ({ paymentId, allocate, requestId }: { paymentId: string; allocate: "FIFO" | { billId: string; amount: number }[]; requestId: string }) => api.brokerAllocations.create(paymentId, allocate, requestId),
+    onSuccess: () => invalidate("broker_allocations", "expenses"),
+    onError,
   })
 }
 
@@ -931,7 +950,7 @@ export function useCreateBroker() {
 
 export function useDeleteExpense() {
   const invalidate = useInvalidate()
-  return useMutation({ mutationFn: ({ id, reason, version }: { id: string; reason: string; version?: string }) => v(id, version, () => api.expenses.remove(id, reason)), onSuccess: () => invalidate("expenses"), onError })
+  return useMutation({ mutationFn: ({ id, reason, version }: { id: string; reason: string; version?: string }) => v(id, version, () => api.expenses.remove(id, reason)), onSuccess: () => invalidate("expenses", "broker_allocations"), onError })
 }
 
 /* ------------------------------------------------------------------ Go-live openings (owner, 3 Nov 2026) — Owner / Dev */

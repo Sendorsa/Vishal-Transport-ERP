@@ -2,7 +2,7 @@
 
 import { useMemo } from "react"
 import { customerOnDate } from "@/domain/expenses"
-import { useCustomers, useDrivers, useExpenseMonthLocks, useExpenses, useMonthLocks, useSettings, useVehicleAssignments, useVehicles } from "@/lib/api/hooks"
+import { useBrokerAllocations, useCustomers, useDrivers, useExpenseMonthLocks, useExpenses, useMonthLocks, useSettings, useVehicleAssignments, useVehicles } from "@/lib/api/hooks"
 
 /** Everything the Expense pages read, with the vehicle master's names resolved (registration, type, customer on a date). */
 export function useExpenseData() {
@@ -14,6 +14,7 @@ export function useExpenseData() {
   const locks = useMonthLocks()
   const monthLocks = useExpenseMonthLocks()
   const drivers = useDrivers()
+  const allocations = useBrokerAllocations()
 
   return useMemo(() => {
     const vehicle = new Map((vehicles.data ?? []).map((v) => [v.id, v]))
@@ -40,6 +41,8 @@ export function useExpenseData() {
       /** Expense months locked after review (not the Monthly Sheet Lock of the other modules). */
       monthLocks: monthLocks.data ?? [],
       drivers: drivers.data ?? [],
+      /** Broker Charges: which payments settled which bills (empty for a role without Broker Charges). */
+      allocations: allocations.data ?? [],
       driver,
       vehicle,
       regOf,
@@ -47,7 +50,7 @@ export function useExpenseData() {
       customerName,
       customerOn,
     }
-  }, [expenses.data, expenses.error, vehicles.data, vehicles.error, customers.data, settings.data, assignments.data, locks.data, monthLocks.data, drivers.data])
+  }, [expenses.data, expenses.error, vehicles.data, vehicles.error, customers.data, settings.data, assignments.data, locks.data, monthLocks.data, drivers.data, allocations.data])
 }
 
 export type ExpenseData = ReturnType<typeof useExpenseData>

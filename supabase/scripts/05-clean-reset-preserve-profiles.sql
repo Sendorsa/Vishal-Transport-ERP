@@ -42,7 +42,7 @@ declare
   kept constant text[] := array['public.profiles', 'core.role_permissions', 'core.companies', 'core.vehicle_types', 'core.app_settings', 'finance.payment_categories',
     'audit.events', 'audit.reviews',
     -- Expense (Phase 2B): never reset (§8.2).
-    'expense.import_batches', 'expense.import_items', 'expense.brokers', 'expense.entries', 'expense.entry_vehicles', 'expense.month_locks'];
+    'expense.import_batches', 'expense.import_items', 'expense.brokers', 'expense.entries', 'expense.entry_vehicles', 'expense.month_locks', 'expense.broker_allocations'];
   expense_before text;
   t text;
   n bigint;

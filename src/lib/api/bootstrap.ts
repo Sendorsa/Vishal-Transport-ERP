@@ -18,6 +18,8 @@ import type { CollectionKey, CollectionMap, Settings } from "@/lib/types"
 import { requestScope } from "@/lib/request-scope"
 import { defaultRepairTypes } from "@/domain/tyre"
 import { DEFAULT_SETTINGS, cleanWorkspace, generateSeedData } from "@/lib/storage/seed"
+import { EXPENSE_RESTORE_COLLECTIONS, expenseFigures, expenseLinkProblems, type ExpenseExport, type ExpenseFigures, type ExpenseRestoreCollection } from "@/domain/expense-export"
+import { EXPENSE_SECTIONS, BROKER_ENTRY_LABEL } from "@/domain/expenses"
 
 /** Seeds demo data on first use (or after a schema change). Idempotent and synchronous. */
 /**
@@ -58,7 +60,7 @@ export function ensureSeeded() {
  * Expense collections are never replaced by Load demo data, Clear all data or Restore from file in a browser (Phase 2B,
  * C-7, owner 27 Nov 2026): a whole-workspace operation keeps this browser's Expense data exactly as it is.
  */
-export const EXPENSE_COLLECTIONS: CollectionKey[] = ["expenses", "brokers", "expense_month_locks", "expense_import_batches"]
+export const EXPENSE_COLLECTIONS: CollectionKey[] = ["expenses", "brokers", "expense_month_locks", "expense_import_batches", "broker_allocations"]
 const resettable = COLLECTION_KEYS.filter((k) => !EXPENSE_COLLECTIONS.includes(k))
 
 export function loadDemoData() {
@@ -181,14 +183,71 @@ export function parseBackup(raw: unknown): BackupFile {
   return file
 }
 
+/** What restoring a file's Expense data would do to this browser's (owner, 2 Dec 2026). Changes nothing. */
+export interface ExpenseRestorePlan {
+  /** The file carries Expense data (an export from an app version without it can't replace this browser's). */
+  present: boolean
+  perCollection: { collection: ExpenseRestoreCollection; inFile: number; local: number; replaced: number; added: number; localOnly: number }[]
+  /** This browser's Expense records the file doesn't have — removed by the restore (they're in the backup that downloads first). */
+  localOnly: { collection: ExpenseRestoreCollection; id: string; label: string }[]
+  /** Links the file can't satisfy — the restore is refused while any exist. */
+  missing: string[]
+  /** Broker names without a broker-list record (allowed by the shared database) — shown, restored as they are. */
+  warnings: string[]
+  figures: { file: ExpenseFigures; local: ExpenseFigures }
+}
+
+const restoreLabel = (k: ExpenseRestoreCollection, r: Record<string, unknown>): string => {
+  if (k === "expenses") {
+    const x = r as { section: keyof typeof EXPENSE_SECTIONS; entryType?: keyof typeof BROKER_ENTRY_LABEL | null; date: string; broker?: string; description?: string; amount: number; paidAmount: number }
+    const what = x.section === "BROKER" ? `${BROKER_ENTRY_LABEL[x.entryType ?? "CHARGE"]}${x.broker ? ` · ${x.broker}` : ""}` : (EXPENSE_SECTIONS[x.section]?.title ?? x.section)
+    return `${what} · ${x.date} · ₹${(x.entryType === "PAYMENT" ? x.paidAmount : x.amount).toFixed(2)}${x.description ? ` · ${x.description}` : ""}`
+  }
+  if (k === "brokers") return String(r.name)
+  if (k === "expense_month_locks") return `${String(r.section ?? "All sections")} · ${String(r.month)}`
+  if (k === "expense_import_batches") return String(r.sourceLabel)
+  return `₹${Number(r.amount).toFixed(2)} · payment ${String(r.paymentId)} → ${String(r.billId)}`
+}
+
+const restoreSource = (file: BackupFile): ExpenseExport => file.collections as ExpenseExport
+const localExpense = (): ExpenseExport => Object.fromEntries(EXPENSE_RESTORE_COLLECTIONS.map((k) => [k, readCollection(k)])) as ExpenseExport
+
+export function expenseRestorePlan(file: BackupFile): ExpenseRestorePlan {
+  const src = restoreSource(file)
+  const local = localExpense()
+  const perCollection: ExpenseRestorePlan["perCollection"] = []
+  const localOnly: ExpenseRestorePlan["localOnly"] = []
+  for (const k of EXPENSE_RESTORE_COLLECTIONS) {
+    const inFile = (src[k] ?? []) as { id: string }[]
+    const mine = (local[k] ?? []) as unknown as Record<string, unknown>[]
+    const ids = new Set(inFile.map((x) => x.id))
+    const own = mine.filter((x) => !ids.has(String(x.id)))
+    perCollection.push({ collection: k, inFile: inFile.length, local: mine.length, replaced: mine.length - own.length, added: inFile.filter((x) => !mine.some((y) => y.id === x.id)).length, localOnly: own.length })
+    for (const r of own) localOnly.push({ collection: k, id: String(r.id), label: restoreLabel(k, r) })
+  }
+  const { missing, warnings } = expenseLinkProblems(src)
+  return { present: Array.isArray(file.collections.expenses), perCollection, localOnly, missing, warnings, figures: { file: expenseFigures(src), local: expenseFigures(local) } }
+}
+
 /**
- * Replaces all business data with the file's (the audit log and session stay) — except Expense, which is kept as it is
- * (C-7): the file's Expense records are not restored. Call inside a storage transaction.
+ * Replaces all business data with the file's (the audit log and session stay). Expense (C-7) is kept as it is unless
+ * `expenses` is given (owner, 2 Dec 2026): then the file's five Expense collections replace this browser's exactly as
+ * they are in the file — never through the entry API, whose rules may refuse historical records. Refused (nothing
+ * changed) when the file has no Expense data, a link is missing, or `confirmLocalOnly` isn't the number of this
+ * browser's Expense records the file doesn't have. Call inside a storage transaction (all or nothing).
  */
-export function restoreBackup(file: BackupFile) {
+export function restoreBackup(file: BackupFile, opts: { expenses?: { confirmLocalOnly: number } } = {}) {
+  if (opts.expenses) {
+    const plan = expenseRestorePlan(file)
+    if (!plan.present) throw new Error("This file has no Expense data (exported by an app version without it) — this browser's Expense records were kept. Nothing was changed.")
+    if (plan.missing.length)
+      throw new Error(`The file's Expense records point to ${plan.missing.length} missing record${plan.missing.length === 1 ? "" : "s"}: ${plan.missing.slice(0, 5).join("; ")}${plan.missing.length > 5 ? " …" : ""}. Nothing was changed.`)
+    if (opts.expenses.confirmLocalOnly !== plan.localOnly.length)
+      throw new Error(`${plan.localOnly.length} Expense record${plan.localOnly.length === 1 ? "" : "s"} in this browser ${plan.localOnly.length === 1 ? "is" : "are"} not in the file — review and confirm their removal first. Nothing was changed.`)
+  }
   clearAll()
   writeSettings(file.settings)
-  for (const key of resettable) writeCollection(key, (file.collections[key] ?? []) as never)
+  for (const key of opts.expenses ? COLLECTION_KEYS : resettable) writeCollection(key, (file.collections[key] ?? []) as never)
   writeMeta({ version: SCHEMA_VERSION, seededAt: new Date().toISOString(), source: "RESTORED" })
   migrateStorage(true)
 }

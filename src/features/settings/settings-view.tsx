@@ -16,7 +16,7 @@ import { PageHeader } from "@/components/shared/page-header"
 import { SimpleSelect } from "@/components/shared/simple-select"
 import { StatusBadge } from "@/components/shared/status-badge"
 import { ExpenseImportPanel } from "./expense-import"
-import { fetchBackup, useAdminAction, useRestoreBackup, useSettings, useSetupTankerMasters, useUpdateSettings } from "@/lib/api/hooks"
+import { fetchBackup, fetchRestorePlan, useAdminAction, useRestoreBackup, useSettings, useSetupTankerMasters, useUpdateSettings } from "@/lib/api/hooks"
 import { isSharedBackend } from "@/lib/api/client"
 import { can as roleCan, hasOwnerAuthority } from "@/lib/permissions"
 import { useCan, useRole, useSession } from "@/lib/app-state"
@@ -24,6 +24,8 @@ import { STATES } from "@/lib/constants"
 import { formatDate } from "@/lib/format"
 import { can as canRole, ROLES, type Resource } from "@/lib/permissions"
 import { storageUsage } from "@/lib/storage/local-store"
+import type { ExpenseRestorePlan } from "@/lib/api/bootstrap"
+import { formatINR } from "@/lib/format"
 import type { CompanyProfile, ExpenseCategory, Settings, VehicleType } from "@/lib/types"
 import { cn } from "@/lib/utils"
 
@@ -476,15 +478,25 @@ function DataPanel() {
   const [usage, setUsage] = useState<number | null>(null)
   const [confirm, setConfirm] = useState<"reset" | "clear" | null>(null)
   const [file, setFile] = useState<{ name: string; data: unknown } | null>(null)
+  // Expense restore (owner, 2 Dec 2026): opt-in, after reviewing what it replaces.
+  const [plan, setPlan] = useState<ExpenseRestorePlan | null>(null)
+  const [withExpenses, setWithExpenses] = useState(false)
+  const [removeLocalOnly, setRemoveLocalOnly] = useState(false)
   // eslint-disable-next-line react-hooks/set-state-in-effect
   useEffect(() => setUsage(storageUsage()), [admin.isSuccess, restore.isSuccess])
 
   const pick = async (f: File | undefined) => {
     if (!f) return
     try {
-      setFile({ name: f.name, data: JSON.parse(await f.text()) })
-    } catch {
-      toast.error(`${f.name} is not a backup file`)
+      const data = JSON.parse(await f.text())
+      setPlan(null)
+      setWithExpenses(false)
+      setRemoveLocalOnly(false)
+      setFile({ name: f.name, data })
+      setPlan(await fetchRestorePlan(data))
+    } catch (e) {
+      toast.error(e instanceof SyntaxError ? `${f.name} is not a backup file` : e instanceof Error ? e.message : String(e))
+      setFile(null)
     }
   }
   const info = file ? (file.data as { label?: string; exportedAt?: string; collections?: Record<string, unknown[]> }) : null
@@ -512,7 +524,7 @@ function DataPanel() {
             <CardTitle className="flex items-center gap-2 text-sm font-semibold">
               <Upload className="size-4" /> Restore from file
             </CardTitle>
-            <CardDescription>Replaces all data with a backup or prepared import file. A backup of the current data downloads first. This browser&apos;s Expense records are kept as they are.</CardDescription>
+            <CardDescription>Replaces all data with a backup or prepared import file. A backup of the current data downloads first. Expense records are kept unless you choose to replace them too (after reviewing what changes).</CardDescription>
           </CardHeader>
           <CardContent>
             <Input type="file" accept="application/json,.json" onChange={(e) => pick(e.target.files?.[0])} />
@@ -576,10 +588,11 @@ function DataPanel() {
         submitLabel="Download backup and restore"
         destructive
         pending={restore.isPending}
+        submitDisabled={!plan || (withExpenses && (!!plan.missing.length || (plan.localOnly.length > 0 && !removeLocalOnly)))}
         onSubmit={async () => {
           await downloadBackup("vishal-erp-before-restore")
-          await restore.mutateAsync({ data: file!.data, fileName: file!.name })
-          toast.success(`Restored from ${file!.name}`)
+          await restore.mutateAsync({ data: file!.data, fileName: file!.name, ...(withExpenses ? { expenses: { confirmLocalOnly: plan!.localOnly.length } } : {}) })
+          toast.success(`Restored from ${file!.name}${withExpenses ? " — Expense included" : ""}`)
           setFile(null)
         }}
       >
@@ -596,9 +609,87 @@ function DataPanel() {
                   .join(" · ")}
               </p>
             )}
+            {plan && <ExpenseRestoreSection plan={plan} on={withExpenses} onOn={setWithExpenses} confirmed={removeLocalOnly} onConfirmed={setRemoveLocalOnly} />}
           </div>
         )}
       </FormModal>
+    </div>
+  )
+}
+
+/** Restore → Expense (owner, 2 Dec 2026): what the file's Expense data would replace, and the explicit confirmations. */
+function ExpenseRestoreSection({ plan, on, onOn, confirmed, onConfirmed }: { plan: ExpenseRestorePlan; on: boolean; onOn: (v: boolean) => void; confirmed: boolean; onConfirmed: (v: boolean) => void }) {
+  if (!plan.present)
+    return <p className="mt-2 rounded-md border bg-muted/40 px-3 py-2 text-xs">This file has no Expense data — this browser&apos;s Expense records will be kept as they are.</p>
+  const f = plan.figures
+  return (
+    <div className="mt-3 space-y-2 rounded-md border p-3">
+      <label className="flex items-start gap-2 text-sm font-medium">
+        <input type="checkbox" className="mt-0.5" checked={on} onChange={(e) => onOn(e.target.checked)} />
+        Also replace this browser&apos;s Expense data with the file&apos;s (all categories, brokers, month locks, import batches, broker allocations)
+      </label>
+      <table className="w-full text-xs">
+        <thead className="text-muted-foreground">
+          <tr>
+            <th className="text-left font-medium">Collection</th>
+            <th className="text-right font-medium">In file</th>
+            <th className="text-right font-medium">In browser</th>
+            <th className="text-right font-medium">Replaced</th>
+            <th className="text-right font-medium">Local only</th>
+          </tr>
+        </thead>
+        <tbody>
+          {plan.perCollection.map((c) => (
+            <tr key={c.collection}>
+              <td>{c.collection.replace(/_/g, " ")}</td>
+              <td className="num text-right">{c.inFile}</td>
+              <td className="num text-right">{c.local}</td>
+              <td className="num text-right">{c.replaced}</td>
+              <td className={cn("num text-right", c.localOnly && "font-semibold text-destructive")}>{c.localOnly}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      <p className="text-xs text-muted-foreground">
+        File: expense {formatINR(f.file.totalExpense)} · payments {formatINR(f.file.totalPayments)} · outstanding {formatINR(f.file.totalOutstanding)} · advances {formatINR(f.file.vendorAdvances)}. Browser now: expense{" "}
+        {formatINR(f.local.totalExpense)} · payments {formatINR(f.local.totalPayments)}.
+      </p>
+      {plan.missing.length > 0 && (
+        <div className="rounded-md border border-destructive/40 bg-destructive/5 p-2 text-xs">
+          <p className="font-medium text-destructive">Can&apos;t restore Expense: {plan.missing.length} missing link{plan.missing.length === 1 ? "" : "s"} in the file</p>
+          <ul className="mt-1 max-h-28 list-disc overflow-y-auto pl-4">
+            {plan.missing.slice(0, 50).map((m) => (
+              <li key={m}>{m}</li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {plan.warnings.length > 0 && (
+        <details className="text-xs text-muted-foreground">
+          <summary>{plan.warnings.length} broker name{plan.warnings.length === 1 ? "" : "s"} without a broker-list record (restored as they are)</summary>
+          <ul className="mt-1 max-h-28 list-disc overflow-y-auto pl-4">
+            {plan.warnings.slice(0, 50).map((m) => (
+              <li key={m}>{m}</li>
+            ))}
+          </ul>
+        </details>
+      )}
+      {on && plan.localOnly.length > 0 && (
+        <div className="rounded-md border border-amber-500/50 bg-amber-50 p-2 text-xs dark:bg-amber-950/30">
+          <p className="font-medium">{plan.localOnly.length} Expense record{plan.localOnly.length === 1 ? " is" : "s are"} only in this browser and will be removed:</p>
+          <ul className="mt-1 max-h-32 list-disc overflow-y-auto pl-4">
+            {plan.localOnly.slice(0, 100).map((r) => (
+              <li key={`${r.collection}:${r.id}`}>
+                {r.collection.replace(/_/g, " ")} · {r.label} <span className="font-mono text-muted-foreground">{r.id}</span>
+              </li>
+            ))}
+          </ul>
+          <label className="mt-2 flex items-start gap-2 font-medium">
+            <input type="checkbox" className="mt-0.5" checked={confirmed} onChange={(e) => onConfirmed(e.target.checked)} />
+            Remove these {plan.localOnly.length} record{plan.localOnly.length === 1 ? "" : "s"} (they stay in the backup that downloads first)
+          </label>
+        </div>
+      )}
     </div>
   )
 }

@@ -6,6 +6,7 @@
  */
 import type {
   Broker,
+  BrokerAllocation,
   Expense,
   ExpenseImportBatch,
   ExpenseMonthLock,
@@ -653,7 +654,7 @@ const expenseEntries: Spec<Expense> = {
       description: str(j.description), amount: num(j.amount), remarks: str(j.remarks), validFrom: str(j.valid_from), validTill: str(j.valid_till),
       taxType: str(j.tax_type), provider: str(j.provider), policyNo: str(j.policy_no), paymentMode: str(j.payment_mode), paymentReference: str(j.payment_reference),
       paymentStatus: (j.payment_status as Expense["paymentStatus"]) ?? null, paymentDate: str(j.payment_date), driverId: (j.driver_id as string) ?? null,
-      entryType: (j.entry_type as Expense["entryType"]) ?? null, broker: str(j.broker_name), billNo: str(j.bill_no), purpose: str(j.purpose),
+      entryType: (j.entry_type as Expense["entryType"]) ?? null, broker: str(j.broker_name), billNo: str(j.bill_no), ...opt("settlement", j.settlement), purpose: str(j.purpose),
       operatingCompany: str(j.operating_company), vehicleCount: num(j.vehicle_count), paidAmount: num(j.paid_amount),
       requestId: (j.request_id as string) ?? null, importBatchId: (j.import_batch_id as string) ?? null,
     }))
@@ -663,7 +664,7 @@ const expenseEntries: Spec<Expense> = {
     description: x.description ?? "", amount: x.amount ?? 0, remarks: x.remarks ?? "", valid_from: dateOrNull(x.validFrom), valid_till: dateOrNull(x.validTill),
     tax_type: x.taxType ?? "", provider: x.provider ?? "", policy_no: x.policyNo ?? "", payment_mode: x.paymentMode ?? "", payment_reference: x.paymentReference ?? "",
     payment_status: x.paymentStatus ?? null, payment_date: dateOrNull(x.paymentDate), driver_id: x.driverId ?? null, entry_type: x.entryType ?? null,
-    broker_name: x.broker ?? "", bill_no: x.billNo ?? "", purpose: x.purpose ?? "", operating_company: x.operatingCompany ?? "", vehicle_count: x.vehicleCount ?? 0,
+    broker_name: x.broker ?? "", bill_no: x.billNo ?? "", ...(x.settlement ? { settlement: x.settlement } : {}), purpose: x.purpose ?? "", operating_company: x.operatingCompany ?? "", vehicle_count: x.vehicleCount ?? 0,
     paid_amount: x.paidAmount ?? 0, request_id: x.requestId ?? null, import_batch_id: x.importBatchId ?? null, updated_at: x.updatedAt,
   }),
   async afterInsert(sql, x) {
@@ -683,6 +684,15 @@ async function syncEntryVehicles(sql: Sql, entryId: string, before: string[], af
   if (before.length && (await sql(`delete from expense.entry_vehicles where entry_id = $1 returning entry_id`, [entryId])).length !== before.length)
     throw new Error("The database refused this change (your role or the month lock doesn't allow it). Nothing was saved.")
   for (const [i, v] of after.entries()) await sql(`insert into expense.entry_vehicles (entry_id, line_no, vehicle_id) values ($1, $2, $3)`, [entryId, i, v])
+}
+
+/** Broker Charges (owner, 2 Dec 2026): a payment's part settling a bill — its own row; the payment and bill never change. */
+const brokerAllocations: Spec<BrokerAllocation> = {
+  table: "expense.broker_allocations",
+  // Before 20261202000000 is applied there are no allocations (and Expense works as it did).
+  load: async (sql) =>
+    !(await sql<{ ok: boolean }>(`select to_regclass('expense.broker_allocations') is not null as ok`))[0].ok ? [] : (await rows(sql, "expense.broker_allocations")).map((j) => ({ ...base(j), paymentId: str(j.payment_id), billId: str(j.bill_id), amount: num(j.amount), date: str(j.date), requestId: (j.request_id as string) ?? null })),
+  cols: (a) => ({ id: a.id, payment_id: a.paymentId, bill_id: a.billId, amount: a.amount, date: a.date, request_id: a.requestId ?? null, updated_at: a.updatedAt }),
 }
 
 const expenseBrokers: Spec<Broker> = {
@@ -722,11 +732,13 @@ const tankerDispenses: Spec<{ id: string; updatedAt: string; createdAt: string }
 export const SPECS: Record<CollectionKey, Spec<never>> = {
   customers, drivers, vehicles, vehicle_assignments: assignments, month_locks: monthLocks, fuel_stations: fuelStations, tankers,
   diesel_entries: diesel, tanker_loads: tankerLoads, tanker_transfers: tankerTransfers, tanker_adjustments: tankerAdjustments,
-  industrial_supplies: industrialSupplies, tyre_masters: tyreMasters, tyre_invoices: tyreInvoices, tyre_payments: tyrePayments, expenses: expenseEntries, brokers: expenseBrokers, expense_month_locks: expenseMonthLocks, expense_import_batches: expenseImportBatches, adblue_vendors: adblueVendors, adblue_purchases: adbluePurchases, adblue_payments: adbluePayments, adblue_entries: adblueEntries, tanker_dispenses: tankerDispenses, invoices, trips, payments,
+  industrial_supplies: industrialSupplies, tyre_masters: tyreMasters, tyre_invoices: tyreInvoices, tyre_payments: tyrePayments, expenses: expenseEntries, brokers: expenseBrokers, broker_allocations: brokerAllocations, expense_month_locks: expenseMonthLocks, expense_import_batches: expenseImportBatches, adblue_vendors: adblueVendors, adblue_purchases: adbluePurchases, adblue_payments: adbluePayments, adblue_entries: adblueEntries, tanker_dispenses: tankerDispenses, invoices, trips, payments,
 } as unknown as Record<CollectionKey, Spec<never>>
 export const WRITE_ORDER: CollectionKey[] = ["customers", "drivers", "vehicles", "vehicle_assignments", "month_locks", "fuel_stations", "tankers", "diesel_entries", "tanker_loads", "tanker_transfers", "tanker_adjustments", "industrial_supplies", "adblue_vendors", "adblue_purchases", "adblue_entries", "adblue_payments", "tyre_masters", "tyre_invoices", "tyre_payments", "invoices", "trips", "payments", "tanker_dispenses",
   // Expense (Phase 2B) — appended, so no existing module's order changes; FK order: batch → broker → entry → lock.
-  "expense_import_batches", "brokers", "expenses", "expense_month_locks"]
+  "expense_import_batches", "brokers", "expenses", "expense_month_locks",
+  // Broker allocations (2 Dec 2026): after the entries they link (inserted after them, deleted before them).
+  "broker_allocations"]
 
 /** Applies one collection's changes: deletes (by the caller, in reverse FK order) are separate from upserts. */
 export async function applyUpserts(sql: Sql, key: CollectionKey, before: { id: string; updatedAt: string }[], after: { id: string; updatedAt: string }[], ctx: WriteCtx) {

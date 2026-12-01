@@ -18,6 +18,7 @@ import { canEditMonth } from "@/domain/month-lock"
 import {
   blankExpense,
   BROKER_ENTRY_LABEL,
+  BROKER_PAYMENT_METHODS,
   descriptionOptions,
   EXPENSE_SECTIONS,
   expenseProblems,
@@ -102,6 +103,9 @@ function Form({ d, section, expense, defaultDate, blocked, onClose }: { d: Expen
 
   const broker = section === "BROKER"
   const type: BrokerEntryType = f.entryType ?? "CHARGE"
+  // A new bill's Payment Mode (owner, 2 Dec 2026): Credit (owed) or Paid on Spot (saved with its own payment and settled).
+  const newBill = broker && !expense && type === "CHARGE"
+  const [spot, setSpot] = useState<{ on: boolean; date: string; method: string; reference: string }>({ on: false, date: "", method: "", reference: "" })
   const vehicleId = f.vehicleIds[0]
 
   // What will be sent: the typed numbers, the period only when chosen. Broker (owner, 25 Nov 2026: seven fields only):
@@ -118,8 +122,17 @@ function Form({ d, section, expense, defaultDate, blocked, onClose }: { d: Expen
     vehicleCount: broker ? f.vehicleIds.length || (expense && !expense.vehicleIds.length ? expense.vehicleCount : 0) : f.vehicleIds.length,
     validFrom: hasValidity(section) && period ? f.validFrom : "",
     validTill: hasValidity(section) && period ? f.validTill : "",
+    ...(newBill ? { settlement: spot.on ? ("SPOT" as const) : ("CREDIT" as const) } : {}),
   }
-  const problems = expenseProblems(input, today)
+  const spotDate = spot.date || input.date
+  const problems: Record<string, string> = expenseProblems(input, today)
+  if (newBill && spot.on) {
+    if (!BROKER_PAYMENT_METHODS.includes(spot.method)) problems.spotMethod = "Choose the payment method"
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(spotDate)) problems.spotDate = "Enter the payment date"
+    else if (spotDate < input.date) problems.spotDate = "Not before the bill date"
+    else if (spotDate > today) problems.spotDate = "The payment date can't be in the future"
+    else if (isMonthLocked(d.monthLocks, "BROKER", spotDate.slice(0, 7))) problems.spotDate = `${monthLabel(spotDate.slice(0, 7))} is locked in Broker Charges`
+  }
   // A date in a locked Expense month is refused (the API refuses it too).
   if (/^\d{4}-\d{2}-\d{2}$/.test(input.date) && isMonthLocked(d.monthLocks, section, monthOf(input))) problems.date ??= `${monthLabel(monthOf(input))} is locked in ${EXPENSE_SECTIONS[section].title} — choose a date in an open month`
   // Ticked "covers a validity period": both dates are required (the API only knows "both or neither").
@@ -127,7 +140,7 @@ function Form({ d, section, expense, defaultDate, blocked, onClose }: { d: Expen
     if (!input.validFrom) problems.validFrom ??= "Enter the start of the period"
     if (!input.validTill) problems.validTill ??= "Enter the valid-till date"
   }
-  const show = (k: keyof ExpenseInput) => (submitted ? problems[k] : undefined)
+  const show = (k: keyof ExpenseInput | "spotDate" | "spotMethod") => (submitted ? problems[k] : undefined)
 
   const opts = useMemo(
     () => ({
@@ -159,8 +172,8 @@ function Form({ d, section, expense, defaultDate, blocked, onClose }: { d: Expen
     setSubmitted(true)
     if (blocked || Object.keys(problems).length) return
     try {
-      await save.mutateAsync({ id: expense?.id, version: expense?.updatedAt, data: input, reason })
-      toast.success(expense ? "Changes saved" : `${meta.title}: entry saved`)
+      await save.mutateAsync({ id: expense?.id, version: expense?.updatedAt, data: input, reason, ...(newBill && spot.on ? { spot: { date: spotDate, paymentMode: spot.method, paymentReference: spot.reference } } : {}) })
+      toast.success(expense ? "Changes saved" : newBill ? `Bill saved · ${spot.on ? "paid on the spot" : "on credit (outstanding)"}` : `${meta.title}: entry saved`)
       onClose()
     } catch {
       /* the hook shows the error; the dialog keeps the input */
@@ -260,6 +273,29 @@ function Form({ d, section, expense, defaultDate, blocked, onClose }: { d: Expen
       <Field label={opening ? "Opening Outstanding (₹)" : "Bill Amount (₹)"} required error={show("amount") ?? show("paidAmount")} className="sm:col-span-2">
         <Input type="number" inputMode="decimal" min={0} step="0.01" value={amount} onChange={(e) => setAmount(e.target.value)} placeholder="0.00" aria-invalid={!!(show("amount") ?? show("paidAmount")) || undefined} />
       </Field>
+      {newBill && (
+        <Field label="Payment Mode" required className="sm:col-span-2" hint={spot.on ? "Saved with a payment of the bill amount, which settles this bill" : "Owed to the broker — settle it later with Add Payment"}>
+          <SimpleSelect value={spot.on ? "SPOT" : "CREDIT"} onChange={(v) => setSpot((x) => ({ ...x, on: v === "SPOT" }))} options={[{ value: "CREDIT", label: "Credit (pay later)" }, { value: "SPOT", label: "Paid on Spot" }]} />
+        </Field>
+      )}
+      {newBill && spot.on && (
+        <>
+          <Field label="Payment Date" required error={show("spotDate")}>
+            <Input type="date" value={spotDate} min={input.date || undefined} max={today} onChange={(e) => setSpot((x) => ({ ...x, date: e.target.value }))} />
+          </Field>
+          <Field label="Payment Method" required error={show("spotMethod")}>
+            <SimpleSelect value={spot.method} onChange={(v) => setSpot((x) => ({ ...x, method: v }))} options={BROKER_PAYMENT_METHODS.map((m) => ({ value: m, label: m }))} placeholder="Choose the method" />
+          </Field>
+          <Field label="Reference / Voucher No." className="sm:col-span-2">
+            <Input value={spot.reference} onChange={(e) => setSpot((x) => ({ ...x, reference: e.target.value }))} maxLength={80} placeholder="Optional" autoComplete="off" />
+          </Field>
+        </>
+      )}
+      {broker && expense?.entryType === "CHARGE" && (
+        <div className="flex h-9 items-center rounded-md border bg-muted/40 px-3 text-sm sm:col-span-2">
+          Payment Mode: {expense.settlement === "SPOT" ? "Paid on Spot" : expense.settlement === "CREDIT" ? "Credit" : "Not recorded (bill entered before 2 Dec 2026)"}
+        </div>
+      )}
     </>
   )
 

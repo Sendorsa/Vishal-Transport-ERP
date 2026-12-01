@@ -26,7 +26,7 @@ import type {
   CompanyCode,
   Broker,
   Expense,
-  ExpenseMonthLock, ExpenseImportBatch,
+  ExpenseMonthLock, ExpenseImportBatch, BrokerAllocation,
   IndustrialSupply,
   TyreInvoice,
   TyrePayment,
@@ -453,6 +453,7 @@ export interface SeedData {
   brokers: Broker[]
   expense_month_locks: ExpenseMonthLock[]
   expense_import_batches: ExpenseImportBatch[]
+  broker_allocations: BrokerAllocation[]
   adblue_payments: AdBluePayment[]
   invoices: Invoice[]
   payments: Payment[]
@@ -906,5 +907,5 @@ export function generateSeedData(today = new Date(), seed = 20260405): SeedData 
     })
   }
 
-  return { settings, customers, vehicles, drivers, trips, diesel_entries: diesel, adblue_entries: [], vehicle_assignments: [], month_locks: [], fuel_stations: structuredClone(DEFAULT_FUEL_STATIONS), adblue_purchases: [], adblue_vendors: [], tanker_loads: [], tanker_dispenses: [], tankers: [], tanker_transfers: [], tanker_adjustments: [], industrial_supplies: [], tyre_masters: defaultRepairTypes(today.toISOString()), tyre_invoices: [], tyre_payments: [], expenses: [], brokers: [], expense_month_locks: [], expense_import_batches: [], adblue_payments: [], invoices, payments }
+  return { settings, customers, vehicles, drivers, trips, diesel_entries: diesel, adblue_entries: [], vehicle_assignments: [], month_locks: [], fuel_stations: structuredClone(DEFAULT_FUEL_STATIONS), adblue_purchases: [], adblue_vendors: [], tanker_loads: [], tanker_dispenses: [], tankers: [], tanker_transfers: [], tanker_adjustments: [], industrial_supplies: [], tyre_masters: defaultRepairTypes(today.toISOString()), tyre_invoices: [], tyre_payments: [], expenses: [], brokers: [], expense_month_locks: [], expense_import_batches: [], broker_allocations: [], adblue_payments: [], invoices, payments }
 }
