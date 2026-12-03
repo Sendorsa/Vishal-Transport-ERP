@@ -498,11 +498,15 @@ export function useUpdateSettings() {
 export function useAdminAction() {
   const qc = useQueryClient()
   return useMutation({
-    mutationFn: (action: "reset" | "clear") => (action === "reset" ? api.admin.resetDemoData() : api.admin.clearAllData()),
+    mutationFn: ({ action, expenses }: { action: "reset" | "clear"; expenses?: boolean }) => (action === "reset" ? api.admin.resetDemoData() : api.admin.clearAllData({ expenses })),
+    // Every cached query (Expense lists, allocations and brokers included) refetches from the cleared storage.
     onSuccess: () => qc.invalidateQueries(),
     onError,
   })
 }
+
+/** This browser's Expense records per collection (Clear all data's option; one-off read). */
+export const fetchLocalExpenseCounts = () => api.admin.localExpenseCounts()
 
 /** The full backup file, for download (one-off read, not cached). */
 export const fetchBackup = () => api.admin.exportBackup()

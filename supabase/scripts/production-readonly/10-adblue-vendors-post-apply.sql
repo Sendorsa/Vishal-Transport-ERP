@@ -31,7 +31,8 @@ guarded as (  -- the child-row delete guards: edit_delete_guard, Tyre Data's tyr
                      coalesce(to_regprocedure('private.adblue_allocation_delete_guard()'), 0), -- AdBlue supplier payments (20261118000000)
                      coalesce(to_regprocedure('private.vehicle_driver_period_delete_guard()'), 0), -- vehicle driver periods (20261121000000)
                      coalesce(to_regprocedure('private.vehicle_company_period_delete_guard()'), 0), -- vehicle company periods (20261127000000)
-                     coalesce(to_regprocedure('private.entry_vehicle_delete_guard()'), 0)) -- Expense entry vehicles (20261128000000)
+                     coalesce(to_regprocedure('private.entry_vehicle_delete_guard()'), 0), -- Expense entry vehicles (20261128000000)
+                     coalesce(to_regprocedure('private.maintenance_item_delete_guard()'), 0)) -- Maintenance items (20261202000100)
 ),
 cls as (
   select d.t, case
@@ -78,7 +79,11 @@ from (values
         (case when to_regclass('expense.entries') is not null then 'expense.entries=owner/dev' end),
         (case when to_regclass('expense.entry_vehicles') is not null then 'expense.entry_vehicles=owner/dev + audited edit' end),
         -- Broker allocations (20261202000000): once applied — deleted only with their payment (Owner / Dev)
-        (case when to_regclass('expense.broker_allocations') is not null then 'expense.broker_allocations=owner/dev' end)
+        (case when to_regclass('expense.broker_allocations') is not null then 'expense.broker_allocations=owner/dev' end),
+        -- Maintenance (20261202000100): once applied — items also inside the invoice's audited edit
+        (case when to_regclass('ops.maintenance_invoices') is not null then 'ops.maintenance_attachments=owner/dev' end),
+        (case when to_regclass('ops.maintenance_invoices') is not null then 'ops.maintenance_invoice_items=owner/dev + audited edit' end),
+        (case when to_regclass('ops.maintenance_invoices') is not null then 'ops.maintenance_invoices=owner/dev' end)
       ) as e(x) where x is not null),
       (select string_agg(t || '=' || c, '; ' order by t) from cls)),
   (11, 'CHECK', 'tables an Employee or AdBlue profile could delete from outside an audited edit', 'none',

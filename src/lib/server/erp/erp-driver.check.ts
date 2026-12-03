@@ -13,6 +13,7 @@ import { btree_gist } from "@electric-sql/pglite/contrib/btree_gist"
 import { PGLiteSocketServer } from "@electric-sql/pglite-socket"
 import postgres from "postgres"
 import type { RequestIdentity } from "@/lib/request-scope"
+import { STORAGE_STANDIN } from "@/lib/supabase/storage-standin"
 
 const U = { DEV: "00000000-0000-0000-0000-0000000000e1", EMP: "00000000-0000-0000-0000-0000000000e3" }
 const P = { DEV: "10000000-0000-0000-0000-0000000000e1", EMP: "10000000-0000-0000-0000-0000000000e3" }
@@ -35,6 +36,7 @@ async function main() {
     grant execute on function auth.uid() to anon, authenticated;
   `)
   const dir = new URL("../../../../supabase/migrations/", import.meta.url)
+  await db.exec(STORAGE_STANDIN) // Supabase Storage's tables (the Maintenance migrations use them)
   for (const f of readdirSync(dir).filter((f) => f.endsWith(".sql")).sort()) await db.exec(readFileSync(new URL(f, dir), "utf8"))
   await db.exec(`
     insert into auth.users values ('${U.DEV}', 'dev@example.com'), ('${U.EMP}', 'staff@example.com');

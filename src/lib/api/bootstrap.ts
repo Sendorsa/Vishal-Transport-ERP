@@ -76,8 +76,8 @@ export function loadDemoData() {
  * The clean go-live workspace (cleanWorkspace in seed.ts): company configuration, the internal tanker source and the
  * three tankers with their vehicles; nothing else, zero stock. Used on first use and by Settings → Clear all data.
  */
-export function loadEmptyWorkspace() {
-  clearAll()
+export function loadEmptyWorkspace(opts: { expenses?: boolean } = {}) {
+  clearAll(opts)
   writeSettings(structuredClone(DEFAULT_SETTINGS))
   for (const key of resettable) writeCollection(key, [])
   const clean = cleanWorkspace(new Date())

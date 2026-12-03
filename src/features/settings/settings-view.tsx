@@ -16,7 +16,7 @@ import { PageHeader } from "@/components/shared/page-header"
 import { SimpleSelect } from "@/components/shared/simple-select"
 import { StatusBadge } from "@/components/shared/status-badge"
 import { ExpenseImportPanel } from "./expense-import"
-import { fetchBackup, fetchRestorePlan, useAdminAction, useRestoreBackup, useSettings, useSetupTankerMasters, useUpdateSettings } from "@/lib/api/hooks"
+import { fetchBackup, fetchLocalExpenseCounts, fetchRestorePlan, useAdminAction, useRestoreBackup, useSettings, useSetupTankerMasters, useUpdateSettings } from "@/lib/api/hooks"
 import { isSharedBackend } from "@/lib/api/client"
 import { can as roleCan, hasOwnerAuthority } from "@/lib/permissions"
 import { useCan, useRole, useSession } from "@/lib/app-state"
@@ -477,6 +477,15 @@ function DataPanel() {
   const mayRestore = role === "OWNER" || role === "DEV"
   const [usage, setUsage] = useState<number | null>(null)
   const [confirm, setConfirm] = useState<"reset" | "clear" | null>(null)
+  // Clear all data → "Also delete this browser's Expense data" (owner, 2 Dec 2026; otherwise kept — C-7).
+  const [clearExpenses, setClearExpenses] = useState(false)
+  const [expenseCounts, setExpenseCounts] = useState<Record<string, number> | null>(null)
+  const askClear = async () => {
+    setClearExpenses(false)
+    setExpenseCounts(null)
+    setConfirm("clear")
+    setExpenseCounts(await fetchLocalExpenseCounts().catch(() => null))
+  }
   const [file, setFile] = useState<{ name: string; data: unknown } | null>(null)
   // Expense restore (owner, 2 Dec 2026): opt-in, after reviewing what it replaces.
   const [plan, setPlan] = useState<ExpenseRestorePlan | null>(null)
@@ -552,10 +561,10 @@ function DataPanel() {
               <CardTitle className="flex items-center gap-2 text-sm font-semibold">
                 <Trash2 className="size-4" /> Start empty
               </CardTitle>
-              <CardDescription>Deletes every customer, vehicle, driver, fuel station, entry and payment in this browser, leaving the clean workspace: company settings, the three tankers (JIO, Office, Mini) with zero stock, and the internal tanker source. Expense records are kept.</CardDescription>
+              <CardDescription>Deletes every customer, vehicle, driver, fuel station, entry and payment in this browser, leaving the clean workspace: company settings, the three tankers (JIO, Office, Mini) with zero stock, and the internal tanker source. Expense records are kept unless you tick “Also delete this browser&apos;s Expense data”.</CardDescription>
             </CardHeader>
             <CardContent>
-              <Button variant="destructive" onClick={() => setConfirm("clear")}>
+              <Button variant="destructive" onClick={() => void askClear()}>
                 Clear all data
               </Button>
             </CardContent>
@@ -573,12 +582,26 @@ function DataPanel() {
         onSubmit={async () => {
           // A backup of the current data always downloads first, as for Restore — the audit log can't bring records back.
           await downloadBackup(confirm === "reset" ? "vishal-erp-before-reset" : "vishal-erp-before-clear")
-          await admin.mutateAsync(confirm!)
-          toast.success(confirm === "reset" ? "Demo data regenerated" : "Workspace cleared")
+          await admin.mutateAsync({ action: confirm!, expenses: confirm === "clear" && clearExpenses })
+          toast.success(confirm === "reset" ? "Demo data regenerated" : clearExpenses ? "Workspace cleared — Expense data deleted too" : "Workspace cleared — Expense data kept")
           setConfirm(null)
         }}
       >
         <p className="text-sm text-muted-foreground">A JSON backup of the current data downloads first. Keep it: it is the only way to bring these records back.</p>
+        {confirm === "clear" && (
+          <div className="mt-3 space-y-1 rounded-md border p-3 text-sm">
+            <label className="flex items-start gap-2 font-medium">
+              <input type="checkbox" className="mt-0.5" checked={clearExpenses} onChange={(e) => setClearExpenses(e.target.checked)} />
+              Also delete this browser&apos;s Expense data
+            </label>
+            <p className="text-xs text-muted-foreground">
+              {expenseCounts
+                ? `${Object.values(expenseCounts).reduce((t, n) => t + n, 0).toLocaleString("en-IN")} records — ${Object.entries(expenseCounts).map(([k, n]) => `${n} ${k.replace(/_/g, " ")}`).join(" · ")}.`
+                : "Counting…"}{" "}
+              Every entry (Road Tax, Insurance, Fitness, Fines, Broker Charges) with its vehicles, brokers, Expense month locks, import batches and broker allocations. Unticked, Expense data is kept.
+            </p>
+          </div>
+        )}
       </FormModal>
       <FormModal
         open={file !== null}

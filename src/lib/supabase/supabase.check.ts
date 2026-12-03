@@ -15,6 +15,7 @@ import { btree_gist } from "@electric-sql/pglite/contrib/btree_gist"
 import type { Role } from "@/lib/types"
 import type { Database } from "./database.types"
 import { supabaseEnv } from "./env"
+import { STORAGE_STANDIN } from "./storage-standin"
 
 // The database enum must match the app's roles exactly: OWNER, DEV, EMPLOYEE. Migration 20261101000000_erp_roles_three.sql
 // (approved, D-2) dropped ACCOUNTANT and OPS_MANAGER; audit history keeps them only as LegacyRole labels in the app.
@@ -69,6 +70,7 @@ async function main() {
     alter default privileges in schema public grant all on functions to anon, authenticated, service_role;
   `)
   const dir = new URL("../../../supabase/migrations/", import.meta.url)
+  await db.exec(STORAGE_STANDIN) // Supabase Storage's tables (the Maintenance migrations use them)
   for (const f of readdirSync(dir).filter((f) => f.endsWith(".sql")).sort()) await db.exec(readFileSync(new URL(f, dir), "utf8"))
 
   // Sign-in users (auth.users + auth.identities). Google is the only real sign-in; the others prove the database

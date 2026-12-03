@@ -220,7 +220,9 @@ export const AUDIT_REVIEWS_KEY = `${STORAGE_PREFIX}auditReviews`
  * Keys that survive data resets: the audit trail and the Owner's reviews of it — and, since Phase 2B (owner, 27 Nov
  * 2026), this browser's Expense data: Clear all data, Restore from file and Load demo data never delete it (C-7).
  */
-const KEPT_KEYS = new Set([AUDIT_KEY, AUDIT_REVIEWS_KEY, ...["expenses", "brokers", "expenseMonthLocks", "expenseImportBatches", "brokerAllocations"].map((k) => `${STORAGE_PREFIX}${k}`)])
+/** This browser's Expense data: entries (with their vehicle lines), brokers, month locks, import batches (with their items), broker allocations. */
+export const EXPENSE_STORAGE_KEYS = new Set(["expenses", "brokers", "expenseMonthLocks", "expenseImportBatches", "brokerAllocations"].map((k) => `${STORAGE_PREFIX}${k}`))
+const KEPT_KEYS = new Set([AUDIT_KEY, AUDIT_REVIEWS_KEY, ...EXPENSE_STORAGE_KEYS])
 
 /** The Owner's reviews of deletion events, oldest first. */
 export function readAuditReviews(): AuditReview[] {
@@ -562,14 +564,19 @@ export function writeMeta(meta: StorageMeta) {
  */
 const keptByReset = (k: string) => KEPT_KEYS.has(k) || k.startsWith(`${STORAGE_PREFIX}ui:`)
 
-/** Removes every data key this app owns — never the audit trail or the session. */
-export function clearAll() {
+/**
+ * Removes every data key this app owns — never the audit trail or the session. Expense data stays (C-7) unless
+ * `expenses` (owner, 2 Dec 2026: Clear all data → "Also delete this browser's Expense data"): then all five Expense keys
+ * go too, with their cached copies — never one without the others (no allocation outlives its payment or bill).
+ */
+export function clearAll(opts: { expenses?: boolean } = {}) {
   if (requestScope()) throw new Error("The shared database is never cleared or reset from the application.")
   if (!isBrowser()) return
+  const kept = (k: string) => keptByReset(k) && !(opts.expenses && EXPENSE_STORAGE_KEYS.has(k))
   Object.keys(window.localStorage)
-    .filter((k) => k.startsWith(STORAGE_PREFIX) && !keptByReset(k))
+    .filter((k) => k.startsWith(STORAGE_PREFIX) && !kept(k))
     .forEach(removeItem)
-  for (const k of [...browserCache.keys()]) if (!keptByReset(k)) browserCache.delete(k)
+  for (const k of [...browserCache.keys()]) if (!kept(k)) browserCache.delete(k)
 }
 
 /** Approximate bytes used by this app (UTF-16 → 2 bytes per char). */

@@ -1,7 +1,7 @@
 "use client"
 
 import { useMemo, useState } from "react"
-import { IndianRupee, Lock, Plus, ReceiptText, X } from "lucide-react"
+import { IndianRupee, Lock, Plus, ReceiptText, Wallet, X } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Button } from "@/components/ui/button"
@@ -22,6 +22,7 @@ import {
   allocatedFromPayment,
   billOutstanding,
   billStatus,
+  duesPending,
   isBrokerPayment,
   paymentAdvance,
   customerOfRecord,
@@ -48,6 +49,7 @@ import { expenseSectionAllowed } from "@/lib/permissions"
 import { useStoredMonth } from "@/features/diesel/parts"
 import { formatDate, formatINR, round2, todayISO } from "@/lib/format"
 import type { Expense, ExpenseSection } from "@/lib/types"
+import { cn } from "@/lib/utils"
 import { useExpenseData } from "./expense-data"
 import { ExpenseDialog } from "./expense-form"
 import { ExpenseMonthBar } from "./expense-month-bar"
@@ -353,7 +355,7 @@ export function ExpensePage({ section }: { section: ExpenseSection }) {
         <BrokerOutstandingTab d={d} broker={f.broker} />
       ) : (
         <>
-          <div className="grid gap-3 sm:grid-cols-2 xl:max-w-3xl">
+          <div className={cn("grid gap-3 sm:grid-cols-2", broker ? "lg:grid-cols-3 xl:max-w-5xl" : "xl:max-w-3xl")}>
             <StatsCard
               label="Number of Invoices"
               value={cards.invoices}
@@ -374,6 +376,16 @@ export function ExpensePage({ section }: { section: ExpenseSection }) {
                     : `Σ the amounts of the ${meta.title.toLowerCase()} entries shown by the filters. Each entry is a payment made on its transaction date.`
               }
             />
+            {broker && (
+              // Dues Pending (owner, 2 Dec 2026): the Outstanding tab's figure for the Broker filter — all months, as of today.
+              <StatsCard
+                label="Dues Pending"
+                value={formatINR(duesPending(d.expenses, d.allocations, f.broker))}
+                icon={Wallet}
+                hint={`${f.broker ? (opts.broker.find((o) => o.value === f.broker)?.label ?? "This broker") : "All brokers"} · all months, as of today`}
+                info="Σ still owed on every bill and opening balance of the broker chosen in the Broker filter (all brokers when none is chosen), any month: bill amount − Amount Paid recorded on an older bill − payments allocated to it. Paid bills add ₹0.00, part-paid bills what remains, credit bills their full amount. Advances (payments not yet allocated) are not deducted — allocate them to settle bills. Same figure as the Outstanding tab."
+              />
+            )}
           </div>
 
           <section className="space-y-2">

@@ -13,6 +13,7 @@ import { PGlite } from "@electric-sql/pglite"
 import { btree_gist } from "@electric-sql/pglite/contrib/btree_gist"
 import type { CollectionKey } from "@/lib/types"
 import { applyUpserts, loadSettings, SPECS, WRITE_ORDER, writeSettings, type Sql } from "./tables"
+import { STORAGE_STANDIN } from "@/lib/supabase/storage-standin"
 
 /**
  * Fields the database deliberately stores differently — each with its reason. Anything else that differs is a bug.
@@ -33,6 +34,7 @@ async function main() {
     grant usage on schema public, auth to anon, authenticated, service_role;
   `)
   const dir = new URL("../../../../supabase/migrations/", import.meta.url)
+  await db.exec(STORAGE_STANDIN) // Supabase Storage's tables (the Maintenance migrations use them)
   for (const f of readdirSync(dir).filter((f) => f.endsWith(".sql")).sort()) await db.exec(readFileSync(new URL(f, dir), "utf8"))
   const sql: Sql = async (text, params) => (await db.query(text, params ?? [])).rows as never[]
   await db.exec(`set session_replication_role = replica; set timezone = 'UTC';`)

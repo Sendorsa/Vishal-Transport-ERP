@@ -66,7 +66,8 @@ async function main() {
 
   // This browser's own Expense data: one record the file doesn't have (local-only), one the file replaces.
   const localOnly = await api.expenses.create({ ...blankExpense("FITNESS", "2026-10-05"), vehicleIds: [v2.id], companyCode: "VT", description: "LOCAL FC", amount: 999 })
-  const snapshot = () => JSON.stringify(Object.keys(storage).filter((k) => k.startsWith("vt:") && !k.startsWith("vt:ui:") && k !== "vt:audit" && k !== "vt:auditReviews").sort().map((k) => [k, storage.getItem(k)]))
+  const snapshot = () => JSON.stringify(Object.keys(storage).filter((k) => k.startsWith("vt:") && !k.startsWith("vt:ui:")).sort().map((k) => [k, storage.getItem(k)]))
+  // Every data key, the audit log included (a refused call adds no event); not the session.
   const before = snapshot()
 
   /* 1. the plan */
@@ -164,7 +165,56 @@ async function main() {
   assert.ok(!d.brokerRows.every(d.brokerSame), "broker-wise difference")
   assert.equal(compareExpenseExports(broken.collections, broken.collections).same, false, "a file with missing links is never 'identical'")
 
-  console.log("expense restore: plan, refusals (local-only, missing links, no Expense data, duplicates, roles), exact restore, figures, rerun, rollback, comparison: all checks passed")
+  /* 7. Clear all data (owner, 2 Dec 2026): Expense kept by default (C-7); deleted — all five, cache too — only when chosen */
+  {
+    const { expenseLinkProblems } = await import("@/domain/expense-export")
+    setRole("OWNER")
+    await api.admin.restoreBackup(prodFile, "prod.json", { expenses: { confirmLocalOnly: 0 } })
+    const KEYS = ["vt:expenses", "vt:brokers", "vt:expenseMonthLocks", "vt:expenseImportBatches", "vt:brokerAllocations"]
+    const counts = () => api.admin.localExpenseCounts()
+    const full = { expenses: 11, brokers: 1, expense_month_locks: 1, expense_import_batches: 1, broker_allocations: 1 }
+    assert.deepEqual(await counts(), full, "the Clear dialog's count: every Expense collection")
+    // Warm every cache the app reads Expense through (storage cache and the API lists).
+    assert.equal((await api.expenses.list()).length, 11)
+    assert.equal((await api.brokerAllocations.list()).length, 1)
+    assert.equal((await api.brokers.list()).length, 1)
+
+    await api.admin.clearAllData()
+    assert.deepEqual(await counts(), full, "Clear all data without the option: Expense kept (C-7)")
+    assert.equal(readCollection("customers").length, 0, "…the rest cleared")
+
+    const keep = snapshot()
+    for (const r of ["EMPLOYEE", "EMP1"] as const) {
+      setRole(r)
+      await assert.rejects(api.admin.clearAllData({ expenses: true }), /Only the Owner or Dev/, `${r} can't clear`)
+      assert.equal(snapshot(), keep, `${r}: nothing changed`)
+    }
+    setRole("OWNER")
+    failure.key = "vt:auditEvents"
+    failure.once = true
+    await assert.rejects(api.admin.clearAllData({ expenses: true }), /simulated storage failure on vt:auditEvents/, "a failed write at the end of the clear")
+    assert.equal(snapshot(), keep, "…rolls every key back: Expense data still there")
+    assert.equal((await api.expenses.list()).length, 11, "…and the cache reads the restored data")
+
+    const events = readAuditEvents().length
+    await api.admin.clearAllData({ expenses: true })
+    for (const k of KEYS) assert.equal(storage.getItem(k), null, `${k} removed from storage`)
+    assert.deepEqual(await counts(), { expenses: 0, brokers: 0, expense_month_locks: 0, expense_import_batches: 0, broker_allocations: 0 }, "every Expense collection empty")
+    assert.deepEqual([(await api.expenses.list()).length, (await api.brokerAllocations.list()).length, (await api.brokers.list()).length, (await api.expenseMonths.list()).length], [0, 0, 0, 0], "no stale cached record: entries, allocations, brokers, month locks")
+    assert.deepEqual(expenseLinkProblems(exportBackup().collections).missing, [], "no orphaned allocation or link left behind")
+    assert.equal(readCollection("tankers").length, 3, "…the clean workspace (three tankers)")
+    assert.equal(storage.getItem("vt:ui:role"), "OWNER", "the session is kept")
+    assert.equal(readAuditEvents().length, events + 1, "the audit trail is kept, plus the clear's event")
+    assert.match(readAuditEvents().at(-1)!.label, /Expense data deleted too \(15 records\)/)
+
+    // Restore after a clear: without the option the (empty) local Expense data is kept; with it, replaced.
+    await api.admin.restoreBackup(prodFile, "prod.json")
+    assert.equal(readCollection("expenses").length, 0, "restore without the Expense option: local Expense data unchanged")
+    await api.admin.restoreBackup(prodFile, "prod.json", { expenses: { confirmLocalOnly: 0 } })
+    assert.deepEqual(exportBackup().collections.expenses, prodFile.collections.expenses, "restore with it: replaced by the file's")
+  }
+
+  console.log("expense restore: plan, refusals (local-only, missing links, no Expense data, duplicates, roles), exact restore, figures, rerun, rollback, comparison; clear all data with / without Expense, cache, rollback: all checks passed")
 }
 
 main().catch((e) => {

@@ -32,21 +32,25 @@ declare
   why constant text := 'Production clean reset, accounts preserved (owner-approved, 4 Nov 2026)';
   -- Children before parents (foreign keys). Every one is emptied (fuel stations: all but dv_tanker).
   cleared constant text[] := array['core.profile_customer_access', 'finance.payment_allocations', 'finance.payments', 'billing.invoice_line_trips', 'billing.invoice_lines', 'billing.invoices',
-    'ops.trips', 'ops.tyre_payment_allocations', 'ops.tyre_payments', 'ops.tyre_invoice_items', 'ops.tyre_invoices', 'ops.tyre_masters', 'fuel.adblue_payment_allocations', 'fuel.adblue_payments', 'fuel.adblue_entries', 'fuel.adblue_purchases', 'fuel.adblue_vendors', 'fuel.diesel_entries', 'fuel.industrial_supply_allocations', 'fuel.industrial_supplies', 'fuel.tanker_loads', 'fuel.tanker_transfers', 'fuel.tanker_adjustments',
+    'ops.trips', 'ops.tyre_payment_allocations', 'ops.tyre_payments', 'ops.tyre_invoice_items', 'ops.tyre_invoices', 'ops.tyre_masters', 'ops.maintenance_attachments', 'ops.maintenance_invoice_items', 'ops.maintenance_invoices', 'ops.maintenance_masters', 'fuel.adblue_payment_allocations', 'fuel.adblue_payments', 'fuel.adblue_entries', 'fuel.adblue_purchases', 'fuel.adblue_vendors', 'fuel.diesel_entries', 'fuel.industrial_supply_allocations', 'fuel.industrial_supplies', 'fuel.tanker_loads', 'fuel.tanker_transfers', 'fuel.tanker_adjustments',
     'fuel.tankers', 'core.vehicle_assignments', 'core.vehicle_status_periods', 'core.customer_route_rates', 'core.customer_pricing', 'core.customer_status_periods',
     'core.month_locks', 'core.vehicle_driver_periods', 'core.vehicle_company_periods', 'core.vehicle_document_alerts', 'core.vehicles', 'core.drivers', 'core.customers', 'fuel.fuel_stations'];
   -- Tables whose rows carry their own audit record id (child rows are covered by their parent's event).
-  audited constant text[] := array['finance.payments', 'billing.invoices', 'ops.trips', 'ops.tyre_payments', 'ops.tyre_invoices', 'ops.tyre_masters', 'fuel.adblue_payments', 'fuel.adblue_entries', 'fuel.adblue_purchases', 'fuel.adblue_vendors', 'fuel.diesel_entries',
+  audited constant text[] := array['finance.payments', 'billing.invoices', 'ops.trips', 'ops.tyre_payments', 'ops.tyre_invoices', 'ops.tyre_masters', 'ops.maintenance_invoices', 'ops.maintenance_masters', 'fuel.adblue_payments', 'fuel.adblue_entries', 'fuel.adblue_purchases', 'fuel.adblue_vendors', 'fuel.diesel_entries',
     'fuel.industrial_supplies', 'fuel.tanker_loads', 'fuel.tanker_transfers', 'fuel.tanker_adjustments', 'fuel.tankers', 'core.month_locks', 'core.vehicles', 'core.drivers', 'core.customers',
     'fuel.fuel_stations'];
   kept constant text[] := array['public.profiles', 'core.role_permissions', 'core.companies', 'core.vehicle_types', 'core.app_settings', 'finance.payment_categories',
     'audit.events', 'audit.reviews',
     -- Expense (Phase 2B): never reset (§8.2).
-    'expense.import_batches', 'expense.import_items', 'expense.brokers', 'expense.entries', 'expense.entry_vehicles', 'expense.month_locks', 'expense.broker_allocations'];
+    'expense.import_batches', 'expense.import_items', 'expense.brokers', 'expense.entries', 'expense.entry_vehicles', 'expense.month_locks', 'expense.broker_allocations',
+    -- Maintenance's file-cleanup queue (20261202000100): never deleted — it records which bill files still have to leave Storage.
+    'ops.maintenance_storage_purges'];
   expense_before text;
   t text;
   n bigint;
   unknown text;
+  live_files bigint := 0;
+  open_files_before bigint := 0;
   profiles_before text := (select md5(coalesce(string_agg(concat_ws('|', id, user_id, email, role, status, full_name, activated_at, updated_at), ',' order by id), '')) from public.profiles);
   users_before text := (select md5(coalesce(string_agg(id::text, ',' order by id), '')) from auth.users);
   identities_before text := (select md5(coalesce(string_agg(id::text, ',' order by id), '')) from auth.identities);
@@ -78,6 +82,7 @@ begin
 
   -- One SYSTEM deletion event per business row, with its full snapshot (checked at COMMIT: no change without its event).
   foreach t in array audited loop
+    if to_regclass(t) is null then continue; end if; -- a module whose migration isn't applied yet (e.g. Maintenance)
     execute format(
       'insert into audit.events (actor_kind, action, module, record_type, record_id, label, before, reason, note)
        select ''SYSTEM'', ''DELETED'', ''System'', %L, x.%I, ''Clean reset'', to_jsonb(x), %L, ''Business data cleared; accounts preserved''
@@ -90,20 +95,37 @@ begin
   select 'SYSTEM', 'UPDATED', 'Accounts', 'Customer access', a.profile_id::text, 'Clean reset', to_jsonb(a), why, 'Customer access removed with the business data'
   from core.profile_customer_access a;
 
+  if to_regclass('ops.maintenance_attachments') is not null then
+    live_files := (select count(*) from ops.maintenance_attachments where status in ('PENDING', 'STORED'));
+    open_files_before := (select count(*) from ops.maintenance_storage_purges where completed_at is null);
+  end if;
+
   -- Invoiced trips are locked to their invoice: release them first (an invoice_id-only change, as cancelling does).
   update ops.trips set invoice_id = null where invoice_id is not null;
 
   foreach t in array cleared loop
+    if to_regclass(t) is null then continue; end if;
     execute format('delete from %s %s', t, case when t = 'fuel.fuel_stations' then 'where not is_tanker_source' else '' end);
     get diagnostics n = row_count;
     raise notice '% rows removed from %', n, t;
   end loop;
+
+  -- Maintenance (20261202000100): every live bill file of a deleted attachment must be queued for removal (the queue is
+  -- kept; files are removed by the app's cleanup through the Storage API — never by SQL, which Supabase blocks).
+  if to_regclass('ops.maintenance_attachments') is not null then
+    set constraints ops.maintenance_attachments_enqueue immediate;
+    if (select count(*) from ops.maintenance_storage_purges where completed_at is null) - open_files_before <> live_files then
+      raise exception 'Maintenance: % live bill file(s) should have been queued for removal — aborting, nothing changed.', live_files;
+    end if;
+    raise notice '% Maintenance bill file(s) queued for removal from Storage', live_files;
+  end if;
 
   insert into audit.events (actor_kind, action, module, record_type, record_id, label, reason, note)
   values ('SYSTEM', 'DATA_RESET', 'System', 'Data', 'workspace', 'Business data cleared (accounts preserved)', why, 'supabase/scripts/05-clean-reset-preserve-profiles.sql — part A');
 
   -- Proven, not assumed: every business table is empty; accounts and configuration are exactly as they were.
   foreach t in array cleared loop
+    if to_regclass(t) is null then continue; end if;
     execute format('select count(*) from %s %s', t, case when t = 'fuel.fuel_stations' then 'where not is_tanker_source' else '' end) into n;
     if n <> 0 then raise exception '% still has % rows (row level security on the owner?) — aborting, nothing changed.', t, n; end if;
   end loop;

@@ -37,7 +37,7 @@ export function VehicleTyres({ vehicleId }: { vehicleId: string }) {
       <EmptyState
         icon={CircleDot}
         title="No tyre records for this vehicle"
-        description="Tyre and repair invoices recorded for this vehicle in Tyre Data appear here."
+        description="Tyre and repair invoices recorded for this vehicle in Vehicle Service → Tyre appear here."
         action={
           can("tyres") && (
             <Button asChild variant="outline">

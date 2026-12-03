@@ -6,7 +6,8 @@
 --   customers (+ status periods, pricing, route rates), drivers, vehicles (+ status periods, assignments),
 --   fuel stations (except the internal tanker source dv_tanker), tankers, diesel / petrol / EV entries, tanker loads,
 --   transfers, adjustments, AdBlue purchases and entries, payments and vouchers (+ receipt allocations), trips,
---   invoices (+ lines).
+--   invoices (+ lines), Maintenance invoices (+ items, attachment rows) and lists — each live bill file is queued for
+--   removal (ops.maintenance_storage_purges, kept); the files are removed from Storage by the app, never by SQL.
 -- KEEPS: every Expense table (expense.* — Phase 2B: never reset; the script stops if Expense names a vehicle, customer
 --   or driver it would delete, and aborts if any Expense table would change),
 --   auth.users, auth.identities (Google), public.profiles (every account and role), the audit trail (only
@@ -18,7 +19,7 @@
 -- STEP 1 — preview (read-only): run this SELECT alone and compare with the backup's row_counts.
 select t as "table", (xpath('/row/c/text()', query_to_xml(format('select count(*) as c from %s', t), false, true, '')))[1]::text::int as rows
 from unnest(array[
-  'finance.payment_allocations', 'finance.payments', 'billing.invoice_line_trips', 'billing.invoice_lines', 'billing.invoices', 'ops.trips', 'ops.tyre_payment_allocations', 'ops.tyre_payments', 'ops.tyre_invoice_items', 'ops.tyre_invoices', 'ops.tyre_masters', 
+  'finance.payment_allocations', 'finance.payments', 'billing.invoice_line_trips', 'billing.invoice_lines', 'billing.invoices', 'ops.trips', 'ops.tyre_payment_allocations', 'ops.tyre_payments', 'ops.tyre_invoice_items', 'ops.tyre_invoices', 'ops.tyre_masters', 'ops.maintenance_attachments', 'ops.maintenance_invoice_items', 'ops.maintenance_invoices', 'ops.maintenance_masters', 
   'fuel.adblue_payment_allocations', 'fuel.adblue_payments', 'fuel.adblue_entries', 'fuel.adblue_purchases', 'fuel.adblue_vendors', 'fuel.diesel_entries', 'fuel.industrial_supply_allocations', 'fuel.industrial_supplies', 'fuel.tanker_loads', 'fuel.tanker_transfers', 'fuel.tanker_adjustments',
   'fuel.tankers', 'core.vehicle_assignments', 'core.vehicle_status_periods', 'core.customer_route_rates', 'core.customer_pricing',
   'core.customer_status_periods', 'core.vehicle_driver_periods', 'core.vehicle_company_periods', 'core.vehicle_document_alerts', 'core.vehicles', 'core.drivers', 'core.customers', 'fuel.fuel_stations'
@@ -33,7 +34,7 @@ declare
   why constant text := 'Go-live reset of business data (owner-approved, 3 Nov 2026)';
   -- Children before parents (foreign keys). Tables with an "id" get one DELETED event per row; the child rows of a
   -- parent (periods, pricing, routes, lines, allocations) are covered by their parent's event.
-  audited constant text[] := array['finance.payments', 'billing.invoices', 'ops.trips', 'ops.tyre_payments', 'ops.tyre_invoices', 'ops.tyre_masters', 'fuel.adblue_payments', 'fuel.adblue_entries', 'fuel.adblue_purchases', 'fuel.adblue_vendors',
+  audited constant text[] := array['finance.payments', 'billing.invoices', 'ops.trips', 'ops.tyre_payments', 'ops.tyre_invoices', 'ops.tyre_masters', 'ops.maintenance_invoices', 'ops.maintenance_masters', 'fuel.adblue_payments', 'fuel.adblue_entries', 'fuel.adblue_purchases', 'fuel.adblue_vendors',
     'fuel.diesel_entries', 'fuel.industrial_supplies', 'fuel.tanker_loads', 'fuel.tanker_transfers', 'fuel.tanker_adjustments', 'fuel.tankers', 'core.vehicles',
     'core.drivers', 'core.customers', 'fuel.fuel_stations'];
   t text;
@@ -42,6 +43,8 @@ declare
   profiles_before bigint := (select count(*) from public.profiles);
   identities_before bigint := (select count(*) from auth.identities);
   users_before bigint := (select count(*) from auth.users);
+  live_files bigint := 0;
+  open_files_before bigint := 0;
 begin
   -- Expense (Phase 2B) is NEVER touched by this reset (docs/PHASE_2B_IMPLEMENTATION_PLAN.md §8.2). It stops before deleting
   -- anything when Expense records name vehicles, customers or drivers this reset would delete, and proves at the end that
@@ -74,10 +77,15 @@ begin
     from core.profile_customer_access a;
   end if;
 
+  if to_regclass('ops.maintenance_attachments') is not null then
+    live_files := (select count(*) from ops.maintenance_attachments where status in ('PENDING', 'STORED'));
+    open_files_before := (select count(*) from ops.maintenance_storage_purges where completed_at is null);
+  end if;
+
   -- Invoiced trips are locked to their invoice: release them first (an invoice_id-only change, as cancelling does).
   if to_regclass('ops.trips') is not null then update ops.trips set invoice_id = null where invoice_id is not null; end if;
 
-  foreach t in array array['core.profile_customer_access', 'finance.payment_allocations', 'finance.payments', 'billing.invoice_line_trips', 'billing.invoice_lines', 'billing.invoices', 'ops.trips', 'ops.tyre_payment_allocations', 'ops.tyre_payments', 'ops.tyre_invoice_items', 'ops.tyre_invoices', 'ops.tyre_masters', 
+  foreach t in array array['core.profile_customer_access', 'finance.payment_allocations', 'finance.payments', 'billing.invoice_line_trips', 'billing.invoice_lines', 'billing.invoices', 'ops.trips', 'ops.tyre_payment_allocations', 'ops.tyre_payments', 'ops.tyre_invoice_items', 'ops.tyre_invoices', 'ops.tyre_masters', 'ops.maintenance_attachments', 'ops.maintenance_invoice_items', 'ops.maintenance_invoices', 'ops.maintenance_masters', 
     'fuel.adblue_payment_allocations', 'fuel.adblue_payments', 'fuel.adblue_entries', 'fuel.adblue_purchases', 'fuel.adblue_vendors', 'fuel.diesel_entries', 'fuel.industrial_supply_allocations', 'fuel.industrial_supplies', 'fuel.tanker_loads', 'fuel.tanker_transfers', 'fuel.tanker_adjustments',
     'fuel.tankers', 'core.vehicle_assignments', 'core.vehicle_status_periods', 'core.customer_route_rates', 'core.customer_pricing',
     'core.customer_status_periods', 'core.vehicle_driver_periods', 'core.vehicle_company_periods', 'core.vehicle_document_alerts', 'core.vehicles', 'core.drivers', 'core.customers', 'fuel.fuel_stations'] loop
@@ -86,6 +94,16 @@ begin
     get diagnostics n = row_count;
     raise notice '% rows removed from %', n, t;
   end loop;
+
+  -- Maintenance (20261202000100): every live bill file of a deleted attachment must be queued for removal (the queue is
+  -- kept; files are removed by the app's cleanup through the Storage API — never by SQL, which Supabase blocks).
+  if to_regclass('ops.maintenance_attachments') is not null then
+    set constraints ops.maintenance_attachments_enqueue immediate;
+    if (select count(*) from ops.maintenance_storage_purges where completed_at is null) - open_files_before <> live_files then
+      raise exception 'Maintenance: % live bill file(s) should have been queued for removal — aborting, nothing changed.', live_files;
+    end if;
+    raise notice '% Maintenance bill file(s) queued for removal from Storage', live_files;
+  end if;
 
   insert into audit.events (actor_kind, action, module, record_type, record_id, label, reason, note)
   values ('SYSTEM', 'DATA_RESET', 'System', 'Data', 'workspace', 'Business data cleared for the clean go-live', why, 'supabase/scripts/03-reset-business-data.sql');

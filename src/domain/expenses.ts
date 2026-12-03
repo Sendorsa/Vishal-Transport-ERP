@@ -330,6 +330,14 @@ export function brokerAccounts(all: Expense[], allocs: BrokerAllocation[]): Brok
 }
 
 /**
+ * Broker Charges → Dues Pending card (owner, 2 Dec 2026): what is still owed on bills and opening balances — the
+ * Outstanding tab's figure (brokerAccounts), for one broker (its textKey) or every broker (""). All months, as of today:
+ * Paid bills add 0, Partial bills their remainder, Credit bills their full amount. Advances are never offset.
+ */
+export const duesPending = (all: Expense[], allocs: BrokerAllocation[], brokerKey = "") =>
+  round2(brokerAccounts(all, allocs).filter((a) => !brokerKey || a.key === brokerKey).reduce((t, a) => t + a.outstanding, 0))
+
+/**
  * The two summary cards of one section, from its records as filtered on screen (each section its own records only):
  *   invoices — the section's expense records; Broker: new charges only (never a payment or an opening balance).
  *   paid     — money recorded as paid:

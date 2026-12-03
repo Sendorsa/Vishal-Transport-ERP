@@ -39,7 +39,7 @@ export async function requestIdentity(): Promise<RequestIdentity | { error: stri
 /* ------------------------------------------------------------------ the allowlist */
 
 /** Never callable from the browser on the shared database (D-9): they would replace or wipe it. */
-const BLOCKED = new Set(["admin.restoreBackup", "admin.resetDemoData", "admin.clearAllData"])
+const BLOCKED = new Set(["admin.restoreBackup", "admin.resetDemoData", "admin.clearAllData", "admin.restorePlan", "admin.localExpenseCounts"])
 
 /** `namespace.method` → the function and whether it writes. Only methods of the public `api` object exist here. */
 export function resolveMethod(name: unknown): { fn: (...args: unknown[]) => Promise<unknown>; write: boolean } | null {

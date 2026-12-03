@@ -5,6 +5,7 @@ import {
   Droplets,
   Bus,
   CircleDot,
+  Wrench,
   ClipboardCheck,
   FileText,
   Gavel,
@@ -28,7 +29,7 @@ import type { ExpenseSection, Role } from "@/lib/types"
  * Sidebar sections, in display order. Add a section here (e.g. a future "Fleet") and tag its items
  * with it — the sidebar renders every section with the same header style.
  */
-export const NAV_GROUPS = ["Overview", "Operations", "Fuel", "Tyre Data", "Expense", "Finance", "System"] as const
+export const NAV_GROUPS = ["Overview", "Operations", "Fuel", "Vehicle Service", "Expense", "Finance", "System"] as const
 export type NavGroup = (typeof NAV_GROUPS)[number]
 
 export interface NavItem {
@@ -58,8 +59,11 @@ export const NAV_ITEMS: NavItem[] = [
   { title: "Diesel", href: "/diesel", icon: Fuel, resource: "diesel", group: "Fuel", mobile: true },
   { title: "Diesel Tankers", short: "Tankers", href: "/tanker", icon: Container, resource: "diesel", group: "Fuel" },
   { title: "AdBlue", href: "/adblue", icon: Droplets, resource: "adblue", group: "Fuel" },
-  // Tyre Data (owner, 17 Nov 2026): tyre / repair invoices.
-  { title: "Tyre", href: "/tyre", icon: CircleDot, resource: "tyres", group: "Tyre Data" },
+  // Vehicle Service (renamed from "Tyre Data", owner 2 Dec 2026). Tyre (owner, 17 Nov 2026): tyre / repair invoices.
+  { title: "Tyre", href: "/tyre", icon: CircleDot, resource: "tyres", group: "Vehicle Service" },
+  // Maintenance (owner, 2 Dec 2026): permission `maintenance` — Dev only for now (UNRELEASED in permissions.ts, owner 3 Dec
+  // 2026); every other role neither sees nor opens it. Under More on phones.
+  { title: "Maintenance", href: "/maintenance", icon: Wrench, resource: "maintenance", group: "Vehicle Service", tab: false },
   // Expense (owner, 25 Nov 2026). Permission `expenses`: Dev, the Owner (28 Nov 2026) and EMP 1 without Insurance
   // (UNRELEASED_ROLES, HIDDEN_EXPENSE_SECTIONS in permissions.ts) — never the Employee.
   { title: "Road Tax", href: "/road-tax", icon: Landmark, resource: "expenses", group: "Expense", tab: false, expenseSection: "ROAD_TAX" },
@@ -77,8 +81,8 @@ export const NAV_ITEMS: NavItem[] = [
 
 /**
  * Sidebar visibility only — not a permission (owner, 4 Nov 2026). Dev sees every item its role can use, unchanged.
- * The Owner and the Employee see only the Fuel and Tyre Data sections and the Audit Log (Settings and every other
- * section hidden; Tyre Data added 17 Nov 2026, Expense 25 Nov 2026) — plus Operations → Vehicles (21 Nov 2026) and Drivers (27 Nov 2026) for both, and, for the Owner
+ * The Owner and the Employee see only the Fuel and Vehicle Service sections and the Audit Log (Settings and every other
+ * section hidden; Tyre added 17 Nov 2026, Expense 25 Nov 2026) — plus Operations → Vehicles (21 Nov 2026) and Drivers (27 Nov 2026) for both, and, for the Owner
  * only, Finance → Payments (owner, 18 Nov 2026); Operations → Customers for the Owner and EMP 1, never the Employee (owner,
  * 1 Dec 2026: `customersPageAllowed`; under More on phones, `tab: false`); the Audit Log needs the `audit` permission (`navFor`); Settings needs
  * `settings`, which the Employee doesn't have. Hidden modules keep their routes, permissions and API access
@@ -88,9 +92,9 @@ export const showInNav = (role: Role, item: NavItem) =>
   (!item.expenseSection || expenseSectionAllowed(role, item.expenseSection)) &&
   (isAdBlueProfile(role)
     ? PROFILE_NAV.includes(item.href)
-    : role === "DEV" || item.group === "Fuel" || item.group === "Tyre Data" || item.group === "Expense" || item.href === "/audit" || item.href === "/vehicles" || item.href === "/drivers" || (role === "OWNER" && OWNER_EXTRA_NAV.includes(item.href)) || (item.href === "/customers" && customersPageAllowed(role)))
+    : role === "DEV" || item.group === "Fuel" || item.group === "Vehicle Service" || item.group === "Expense" || item.href === "/audit" || item.href === "/vehicles" || item.href === "/drivers" || (role === "OWNER" && OWNER_EXTRA_NAV.includes(item.href)) || (item.href === "/customers" && customersPageAllowed(role)))
 
-/** Finance pages the Owner sees in the sidebar besides Fuel / Tyre Data / Audit Log (owner, 18 Nov 2026): Payments only. */
+/** Finance pages the Owner sees in the sidebar besides Fuel / Vehicle Service / Audit Log (owner, 18 Nov 2026): Payments only. */
 const OWNER_EXTRA_NAV = ["/payments"]
 
 /** Tata Adblue and Adblue (owner, 11 Nov 2026): AdBlue, then Diesel — nothing else, in the sidebar or on the phone. */

@@ -20,7 +20,10 @@ with t(name) as (values
   ('fuel.fuel_stations'), ('fuel.tankers'), ('fuel.diesel_entries'), ('fuel.tanker_loads'), ('fuel.tanker_transfers'),
   ('fuel.tanker_adjustments'), ('fuel.adblue_purchases'), ('fuel.adblue_entries'), ('fuel.adblue_vendors'), ('fuel.adblue_payments'), ('fuel.adblue_payment_allocations'), ('fuel.industrial_supplies'), ('fuel.industrial_supply_allocations'),
   ('finance.payment_categories'), ('finance.payments'), ('finance.payment_allocations'),
-  ('ops.trips'), ('ops.tyre_masters'), ('ops.tyre_invoices'), ('ops.tyre_invoice_items'), ('ops.tyre_payments'), ('ops.tyre_payment_allocations'), ('billing.invoices'), ('billing.invoice_lines'), ('billing.invoice_line_trips'),
+  ('ops.trips'), ('ops.tyre_masters'), ('ops.tyre_invoices'), ('ops.tyre_invoice_items'), ('ops.tyre_payments'), ('ops.tyre_payment_allocations'),
+  -- Maintenance (20261202000100): its lists, invoices, items, attachment metadata (the files are in Storage) and the file-cleanup queue.
+  ('ops.maintenance_masters'), ('ops.maintenance_invoices'), ('ops.maintenance_invoice_items'), ('ops.maintenance_attachments'), ('ops.maintenance_storage_purges'),
+  ('billing.invoices'), ('billing.invoice_lines'), ('billing.invoice_line_trips'),
   -- the audit trail and role permissions too (4 Nov 2026: the clean reset can clear the audit trail)
   ('audit.events'), ('audit.reviews'), ('core.role_permissions')
 )

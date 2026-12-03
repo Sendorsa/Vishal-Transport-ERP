@@ -15,6 +15,7 @@ import type { DieselSummaryRow } from "@/domain/diesel"
 import type { Dataset } from "@/domain/analytics"
 import type { StationMonthRow } from "@/domain/station-ledger"
 import type { AdBlueTotals } from "@/domain/adblue-inventory"
+import { STORAGE_STANDIN } from "@/lib/supabase/storage-standin"
 
 const U = { DEV: "00000000-0000-0000-0000-0000000000d1", OWNER: "00000000-0000-0000-0000-0000000000d2", EMP: "00000000-0000-0000-0000-0000000000d3", TATA: "00000000-0000-0000-0000-0000000000d4", ADB: "00000000-0000-0000-0000-0000000000d5", TATA2: "00000000-0000-0000-0000-0000000000d6" }
 const P = { DEV: "10000000-0000-0000-0000-0000000000d1", OWNER: "10000000-0000-0000-0000-0000000000d2", EMP: "10000000-0000-0000-0000-0000000000d3", TATA: "10000000-0000-0000-0000-0000000000d4", ADB: "10000000-0000-0000-0000-0000000000d5", TATA2: "10000000-0000-0000-0000-0000000000d6" }
@@ -45,6 +46,7 @@ async function main() {
     alter default privileges in schema public grant all on tables to anon, authenticated, service_role;
   `)
   const dir = new URL("../../../../supabase/migrations/", import.meta.url)
+  await db.exec(STORAGE_STANDIN) // Supabase Storage's tables (the Maintenance migrations use them)
   for (const f of readdirSync(dir).filter((f) => f.endsWith(".sql")).sort()) await db.exec(readFileSync(new URL(f, dir), "utf8"))
   await db.exec(`
     insert into auth.users values ('${U.DEV}', 'dev@example.com'), ('${U.OWNER}', 'owner@example.com'), ('${U.EMP}', 'staff@example.com');

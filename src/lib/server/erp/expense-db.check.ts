@@ -12,6 +12,7 @@ import { PGlite } from "@electric-sql/pglite"
 import { btree_gist } from "@electric-sql/pglite/contrib/btree_gist"
 import type { RequestIdentity } from "@/lib/request-scope"
 import type { Expense } from "@/lib/types"
+import { STORAGE_STANDIN } from "@/lib/supabase/storage-standin"
 
 const U = { DEV: "00000000-0000-0000-0000-0000000000e1", OWNER: "00000000-0000-0000-0000-0000000000e2", EMP: "00000000-0000-0000-0000-0000000000e3", EMP1: "00000000-0000-0000-0000-0000000000e4" }
 const P = { DEV: "10000000-0000-0000-0000-0000000000e1", OWNER: "10000000-0000-0000-0000-0000000000e2", EMP: "10000000-0000-0000-0000-0000000000e3", EMP1: "10000000-0000-0000-0000-0000000000e4" }
@@ -66,6 +67,7 @@ async function freshDb(upTo: (f: string) => boolean) {
     grant execute on function auth.uid() to anon, authenticated;
     alter default privileges in schema public grant all on tables to anon, authenticated, service_role;
   `)
+  await db.exec(STORAGE_STANDIN) // Supabase Storage's tables (the Maintenance migrations use them)
   for (const f of readdirSync(MIG).filter((f) => f.endsWith(".sql") && upTo(f)).sort()) await db.exec(readFileSync(new URL(f, MIG), "utf8"))
   return db
 }

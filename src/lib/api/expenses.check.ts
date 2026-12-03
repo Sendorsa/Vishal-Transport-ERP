@@ -422,7 +422,7 @@ async function main() {
   assert.deepEqual([lockEvent?.action, lockEvent?.module, lockEvent?.label], ["MONTH_LOCKED", "Expense", "Road Tax · November 2026"], "audited, naming the section")
   /* 8. owner, 27 Nov 2026 — Road Tax paying company and descriptions; Broker credit and payments; Fines driver */
   setRole("DEV")
-  const { brokerOutstanding, brokerLedger, brokerMonthAccounts, brokerAccounts, billOutstanding, billStatus, fifoAllocation, paymentAdvance } = await import("@/domain/expenses")
+  const { brokerOutstanding, brokerLedger, brokerMonthAccounts, brokerAccounts, billOutstanding, billStatus, fifoAllocation, paymentAdvance, duesPending } = await import("@/domain/expenses")
   const { PossibleDuplicateError } = await import("./index")
   // Road Tax: the paying company is required and stored on the entry, never taken from the vehicle.
   await assert.rejects(api.expenses.create({ ...rt, date: "2026-10-05", companyCode: null }), /paying company/, "no paying company: refused")
@@ -522,6 +522,39 @@ async function main() {
     await assert.rejects(api.expenses.create(base("BROKER", { broker: H, billNo: "H4", description: "x", amount: 10, date: "2026-10-25" }), { spot: { date: "2026-10-24", paymentMode: "UPI" } }), /before its bill date/, "a spot payment never before the bill")
     await assert.rejects(api.expenses.create(base("BROKER", { broker: H, billNo: "H5", description: "x", amount: 10, date: "2026-10-25" }), { spot: { date: "2026-10-25", paymentMode: "" } }), /payment method/, "…and names its method")
     assert.equal(all().filter((x) => x.broker === H && ["H4", "H5"].includes(x.billNo ?? "")).length, 0, "…a refused spot save leaves no bill behind")
+  }
+
+  // Dues Pending card (owner, 2 Dec 2026): the Outstanding tab's figure (brokerAccounts) — Paid 0, Partial the remainder,
+  // Credit in full, an opening balance like a bill; advances never offset; per broker (textKey) or all brokers.
+  {
+    const T = "2026-10-01T00:00:00Z"
+    type Expense = import("@/lib/types").Expense
+    const r = (id: string, x: Partial<Expense>): Expense => ({ ...base("BROKER", { date: "2026-10-01", ...x }), id, customerId: null, createdAt: T, updatedAt: T })
+    const recs = [
+      r("d_open", { entryType: "BROUGHT_FORWARD", broker: "Dues A", description: "Opening", amount: 500 }),
+      r("d_paid", { broker: "Dues A", billNo: "1", description: "Fully paid by allocation", amount: 1000, settlement: "CREDIT" }),
+      r("d_part", { broker: "Dues A", billNo: "2", description: "Part paid", amount: 2000, settlement: "CREDIT" }),
+      r("d_hist", { broker: "Dues A", billNo: "3", description: "Older bill, Amount Paid on it", amount: 800, paidAmount: 300, paymentDate: "2026-10-01" }),
+      r("d_cred", { broker: "Dues A", billNo: "4", description: "Credit", amount: 1500, settlement: "CREDIT" }),
+      r("d_spot", { broker: "Dues A", billNo: "5", description: "Paid on spot", amount: 400, settlement: "SPOT" }),
+      r("d_pay1", { entryType: "PAYMENT", broker: "Dues A", paidAmount: 1700, paymentDate: "2026-10-02" }),
+      r("d_pay2", { entryType: "PAYMENT", broker: "Dues A", paidAmount: 400, paymentDate: "2026-10-01" }),
+      r("d_adv", { entryType: "PAYMENT", broker: "Dues A", paidAmount: 5000, paymentDate: "2026-10-03" }), // an advance, unallocated
+      r("d_b_cred", { broker: "dues  b", billNo: "9", description: "Other broker", amount: 250, settlement: "CREDIT" }),
+    ]
+    const al = (id: string, paymentId: string, billId: string, amount: number) => ({ id, paymentId, billId, amount, date: "2026-10-02", createdAt: T, updatedAt: T })
+    const allocs = [al("a1", "d_pay1", "d_paid", 1000), al("a2", "d_pay1", "d_part", 700), al("a3", "d_pay2", "d_spot", 400)]
+    assert.deepEqual(["d_paid", "d_part", "d_hist", "d_cred", "d_spot"].map((id) => billStatus(recs.find((x) => x.id === id)!, allocs)), ["PAID", "PARTIAL", "PARTIAL", "CREDIT", "PAID"])
+    // 500 opening + 0 paid + 1,300 part + 500 older (800 − 300) + 1,500 credit + 0 spot = 3,800 — the 5,000 advance not offset.
+    assert.equal(duesPending(recs, allocs, "DUES A"), 3800, "Dues Pending, one broker: Paid 0, Partial the remainder, Credit in full, advance not offset")
+    assert.equal(duesPending(recs, allocs, "DUES B"), 250, "…another broker (spacing / case ignored)")
+    assert.equal(duesPending(recs, allocs), 4050, "…all brokers")
+    assert.equal(duesPending(recs, allocs, "NOBODY"), 0)
+    assert.equal(duesPending(recs, allocs, "DUES A"), brokerAccounts(recs, allocs).find((a) => a.key === "DUES A")!.outstanding, "= the Outstanding tab's figure")
+    assert.equal(paymentAdvance(recs.find((x) => x.id === "d_adv")!, allocs), 5000)
+    // After a later allocation (the card's data refreshes with it): the advance settles the credit bill.
+    assert.equal(duesPending(recs, [...allocs, al("a4", "d_adv", "d_cred", 1500)], "DUES A"), 2300, "an allocation lowers Dues Pending by its amount")
+    assert.equal(duesPending([...recs, r("d_new", { broker: "Dues A", billNo: "6", description: "New credit bill", amount: 99.5, settlement: "CREDIT" })], allocs, "DUES A"), 3899.5, "a new credit bill raises it")
   }
 
   // Fines: the driver from the driver master — by id; the name shown follows the master.

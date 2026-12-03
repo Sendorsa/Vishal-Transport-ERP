@@ -12,6 +12,7 @@ import { btree_gist } from "@electric-sql/pglite/contrib/btree_gist"
 import { can, RESOURCES, type Action } from "@/lib/permissions"
 import type { Role } from "@/lib/types"
 import { todayISO } from "@/lib/format"
+import { STORAGE_STANDIN } from "./storage-standin"
 
 const OWNER = "00000000-0000-0000-0000-0000000000a1"
 const DEV = "00000000-0000-0000-0000-0000000000a2"
@@ -31,6 +32,7 @@ async function main() {
     alter default privileges in schema public grant all on tables to anon, authenticated, service_role;
   `)
   const url = new URL("../../../supabase/migrations/", import.meta.url)
+  await db.exec(STORAGE_STANDIN) // Supabase Storage's tables (the Maintenance migrations use them)
   for (const f of readdirSync(url).filter((f) => f.endsWith(".sql")).sort()) {
     try {
       await db.exec(readFileSync(new URL(f, url), "utf8"))

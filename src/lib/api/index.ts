@@ -30,7 +30,7 @@ import { assignmentIndex, assignmentOn, correctedPeriods, handedOverBy, inferAss
 import { endOfMonthISO, formatDate, formatINR, formatNumber, monthKey, round2, todayISO, formatLitres } from "@/lib/format"
 import { appendAuditEvent, appendAuditReviews, readAuditEvents, readAuditReviews, readCollection, readTargeted, readSettings, runInTransaction, writeCollection, writeSettings } from "@/lib/storage/local-store"
 import type { AdBlueEntry, AdBluePayment, AdBluePurchase, AdBlueVendor, AuditEvent, Broker, BrokerAllocation, CompanyCode, CompanyScope, Expense, ExpenseImportBatch, ExpenseImportItem, ExpenseMonthLock, ExpenseSection, Customer, DieselEntry, Driver, FuelStation, IndustrialSupply, Invoice, NewEntity, TyreInvoice, TyreInvoiceItem, TyreMaster, TyreMasterKind, TyrePayment, TyreTaxType, Payment, PaymentMode, Settings, Tanker, TankerAdjustment, TankerDispense, TankerLoad, TankerTransfer, Trip, Vehicle, VehicleAssignment } from "@/lib/types"
-import { ensureSeeded, expenseRestorePlan, exportBackup, loadDemoData, loadEmptyWorkspace, parseBackup, restoreBackup, type BackupFile } from "./bootstrap"
+import { EXPENSE_COLLECTIONS, ensureSeeded, expenseRestorePlan, exportBackup, loadDemoData, loadEmptyWorkspace, parseBackup, restoreBackup, type BackupFile } from "./bootstrap"
 import { createLocalRepository, latency, newId, NotFoundError } from "./repository"
 import { ConflictError, pendingVersions, runWithVersions } from "@/lib/versions"
 import { NeedData, requestScope } from "@/lib/request-scope"
@@ -4142,14 +4142,26 @@ export const api = {
         loadDemoData()
         audit({ action: "DATA_RESET", module: "System", recordType: "Data", recordId: "workspace", label: "All data replaced with demo data (Settings → Reset)" })
       }),
-    clearAllData: () =>
+    /**
+     * The clean workspace. `expenses` (owner, 2 Dec 2026): this browser's Expense data goes too — every entry (and its
+     * vehicle lines), broker, Expense month lock, import batch (and its items) and broker allocation; otherwise it stays (C-7).
+     */
+    clearAllData: (opts: { expenses?: boolean } = {}) =>
       tx(async () => {
         await latency()
         assertNotShared("Clear all data")
         assertDataAdmin("clear the data")
-        loadEmptyWorkspace()
-        audit({ action: "DATA_RESET", module: "System", recordType: "Data", recordId: "workspace", label: "All data cleared to an empty workspace (Settings → Clear)" })
+        if (opts.expenses && !can(currentRole(), "expenses", "delete")) throw new PermissionError("Your role can't delete Expense data.")
+        const n = EXPENSE_COLLECTIONS.reduce((t, k) => t + readCollection(k).length, 0)
+        loadEmptyWorkspace(opts)
+        audit({ action: "DATA_RESET", module: "System", recordType: "Data", recordId: "workspace", label: `All data cleared to an empty workspace (Settings → Clear)${opts.expenses ? ` — Expense data deleted too (${n} records)` : " — Expense data kept"}` })
       }),
+    /** This browser's Expense records per collection (the Clear dialog's count). Read only; browser backend only. */
+    async localExpenseCounts() {
+      await latency()
+      assertNotShared("Clear all data")
+      return Object.fromEntries(EXPENSE_COLLECTIONS.map((k) => [k, readCollection(k).length])) as Record<(typeof EXPENSE_COLLECTIONS)[number], number>
+    },
   },
 
   /**

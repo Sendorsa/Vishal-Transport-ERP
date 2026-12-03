@@ -7,7 +7,7 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { DataTable, type Column } from "@/components/shared/data-table"
 import { StatsCard } from "@/components/shared/stats-card"
 import { StatusBadge } from "@/components/shared/status-badge"
-import { BILL_STATUS_LABEL, allocatedFromPayment, allocatedToBill, billOutstanding, billStatus, brokerAccounts, entriesOf, isBrokerBill, isBrokerPayment, ledgerOrder, paymentAdvance, type BrokerAccount } from "@/domain/expenses"
+import { BILL_STATUS_LABEL, allocatedFromPayment, allocatedToBill, billOutstanding, billStatus, brokerAccounts, duesPending, entriesOf, isBrokerBill, isBrokerPayment, ledgerOrder, paymentAdvance, type BrokerAccount } from "@/domain/expenses"
 import { formatDate, formatINR, round2 } from "@/lib/format"
 import type { Expense } from "@/lib/types"
 import type { ExpenseData } from "./expense-data"
@@ -32,7 +32,7 @@ export function BrokerOutstandingTab({ d, broker }: { d: ExpenseData; broker: st
       <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
         <StatsCard label="Total Broker Charges" value={formatINR(sum("charges"))} icon={ReceiptText} hint="All bills and opening balances, any date" info="Σ bill amounts + opening balances of the brokers shown." />
         <StatsCard label="Total Payments Made" value={formatINR(sum("payments"))} icon={IndianRupee} hint="All payments to brokers, any date" info="Σ payments to the brokers shown (allocated or not). Amount Paid recorded on older bills is not a payment and isn't counted here." />
-        <StatsCard label="Total Outstanding" value={formatINR(sum("outstanding"))} icon={Wallet} hint="Still owed on bills, as of today" info="Σ per bill: amount − Amount Paid recorded on an older bill − payments allocated to it. Advances are not deducted — they show separately." />
+        <StatsCard label="Total Outstanding" value={formatINR(duesPending(d.expenses, d.allocations, broker))} icon={Wallet} hint="Still owed on bills, as of today" info="Σ per bill: amount − Amount Paid recorded on an older bill − payments allocated to it. Advances are not deducted — they show separately." />
         <StatsCard label="Total Vendor Advances" value={formatINR(sum("advance"))} icon={HandCoins} hint="Paid but not yet allocated to a bill" info="Σ per payment: amount − allocated to bills. Includes payments recorded before 2 Dec 2026, which were never allocated." />
       </div>
       <DataTable data={accounts} getRowId={(a) => a.key} columns={columns} showFooter emptyMessage="No broker bills or payments yet." mobileColumns={["broker", "outstanding", "advance"]} />
