@@ -172,13 +172,14 @@ async function main() {
     ${["cus_a", "cus_b"].map((c) => sysEv("CREATED", "Customers", "Customer", c)).join("\n")}
     ${["veh_1", "veh_2", "veh_3"].map((v) => sysEv("CREATED", "Vehicles", "Vehicle", v)).join("\n")}
   `)
-  const sqlAs = async (who: Who | null, text: string): Promise<Row[]> => {
+  /** Raw SQL in one transaction, as `who` (RLS) or the superuser (null). T = the shape of the last statement's rows. */
+  const sqlAs = async <T extends Row = Row>(who: Who | null, text: string): Promise<T[]> => {
     await db.exec("begin")
     try {
       if (who) await db.exec(`set local role authenticated; select set_config('request.jwt.claim.sub', '${U[who]}', true);`)
       const r = (await db.exec(text)).at(-1)?.rows ?? []
       await db.exec("commit")
-      return r as Row[]
+      return r as T[]
     } catch (e) {
       await db.exec("rollback").catch(() => undefined)
       throw e
@@ -215,7 +216,7 @@ async function main() {
   assert.equal((await sqlAs("DEV", `select count(*)::int n from audit.events where module = 'Maintenance'`))[0].n, 1, "Dev sees the history")
   assert.ok((await sqlAs("DEV", `select m from private.changed_modules(now() - interval '1 hour') m`)).some((x) => x.m === "Maintenance"), "…and polling names Maintenance to Dev")
   assert.ok((await sqlAs("OWNER", `select m from private.changed_modules(now() - interval '1 hour') m`)).some((x) => x.m === "Customers"), "the Owner's polling otherwise unchanged")
-  assert.ok((await sqlAs("OWNER", `select count(*)::int n from audit.events where module <> 'Maintenance'`))[0].n > 0, "…and the rest of the Audit Log too")
+  assert.ok((await sqlAs<{ n: number }>("OWNER", `select count(*)::int n from audit.events where module <> 'Maintenance'`))[0].n > 0, "…and the rest of the Audit Log too")
 
   /* ---------------------------------------------------------------- the future release, simulated in this test database */
   // What releasing Maintenance to the Owner, the Employee and EMP 1 will add (a later migration — NOT part of M1): their
@@ -452,7 +453,7 @@ async function main() {
     ${ev("UPDATED", "Maintenance invoice", "co_5", { reason: "Remove item", before: { items: [{ id: "co_5_li" }, { id: "co_5_li2" }] }, after: { items: [{ id: "co_5_li" }] } })}`)
   assert.equal(await count(`select count(*) from ops.maintenance_invoice_items where invoice_id = 'co_5'`), 1, "…inside one it can")
   // Events are visible to Maintenance roles (module_resource), never to the AdBlue profiles.
-  assert.ok(Number((await sqlAs("EMP1", `select count(*)::int n from audit.events where module = 'Maintenance'`))[0].n) > 0, "EMP 1 sees Maintenance history")
+  assert.ok((await sqlAs<{ n: number }>("EMP1", `select count(*)::int n from audit.events where module = 'Maintenance'`))[0].n > 0, "EMP 1 sees Maintenance history")
   assert.equal((await sqlAs("ADBLUE", `select count(*)::int n from audit.events where module = 'Maintenance'`))[0].n, 0, "Adblue sees none")
 
   /* ================================================================ T-11 the duplicate-invoice warning lookup */
