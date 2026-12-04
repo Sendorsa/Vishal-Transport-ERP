@@ -16,7 +16,7 @@ from (values
       (select coalesce(string_agg(role::text || ':' || permission, ', ' order by role::text), 'none') from core.role_permissions where permission like 'maintenance%')),
   (4, 'CHECK', 'module_resource: Maintenance added, Tyre and the fallback unchanged', 'maintenance · tyres · audit',
       (xpath('/row/c/text()', query_to_xml('select private.module_resource(''Maintenance'') || '' · '' || private.module_resource(''Tyre'') || '' · '' || private.module_resource(''No such module'') as c', false, true, '')))[1]::text),
-  (5, 'CHECK', 'Maintenance functions = repository (fingerprint of all 16)', '16 · c9a38d4d3c7307163f571781e0db1ec4',
+  (5, 'CHECK', 'Maintenance functions = repository (fingerprint of all 17)', '17 · 558f7e32ee9cf174712ecb4f498e9483',
       (select count(*) || ' · ' || md5(string_agg(p.proname || ':' || md5(p.prosrc), ',' order by p.proname)) from pg_proc p join pg_namespace n on n.oid = p.pronamespace
        where n.nspname = 'private' and p.proname like 'maintenance%')),
   (6, 'CHECK', 'triggers on the Maintenance tables', '18',
@@ -45,8 +45,9 @@ from (values
       (select coalesce(string_agg(policyname || ' [' || cmd || ']', ', ' order by policyname), 'none') from pg_policies where schemaname = 'storage' and tablename = 'objects' and policyname ilike 'maintenance%')),
   (14, 'CHECK', 'the duplicate-warning index (supplier + normalised invoice number), never unique', 'present, not unique',
       coalesce((select case when indisunique then 'UNIQUE' else 'present, not unique' end from pg_index where indexrelid = to_regclass('ops.maintenance_invoices_duplicate_idx')), 'missing')),
-  (15, 'CHECK', 'the role that owns the functions reads storage.objects past its row level security', 'yes',
-      (select case when rolsuper or rolbypassrls then 'yes' else 'no' end from pg_roles r join pg_proc p on p.proowner = r.oid
+  (15, 'CHECK', 'the role that owns the functions reads storage.objects / storage.buckets fully (SELECT, superuser or BYPASSRLS)', 'yes',
+      (select case when (r.rolsuper or r.rolbypassrls) and has_table_privilege(r.oid, 'storage.objects', 'SELECT') and has_table_privilege(r.oid, 'storage.buckets', 'SELECT')
+                   then 'yes' else 'no' end from pg_roles r join pg_proc p on p.proowner = r.oid
        where p.oid = to_regprocedure('private.maintenance_attachment_guard()'))),
   (16, 'INFO', 'Maintenance rows: lists · invoices · items · attachments · queued files (0 right after applying)', '',
       (select (select count(*) from ops.maintenance_masters) || ' · ' || (select count(*) from ops.maintenance_invoices) || ' · ' || (select count(*) from ops.maintenance_invoice_items)
@@ -55,8 +56,8 @@ from (values
       (select count(*)::text from storage.objects where bucket_id = 'maintenance-bills')),
   (18, 'CHECK', 'only DEV holds ''*'' — no other role reaches Maintenance', 'DEV',
       (select coalesce(string_agg(role::text, ', ' order by role::text), 'none') from core.role_permissions where permission = '*')),
-  (19, 'CHECK', 'Maintenance audit events readable only with Maintenance access (restrictive rule; "Read audit events" unchanged)', 'Maintenance events: Maintenance access only [SELECT, RESTRICTIVE]',
-      (select coalesce(string_agg(policyname || ' [' || cmd || ', ' || permissive || ']', ', '), 'missing') from pg_policies where schemaname = 'audit' and tablename = 'events' and policyname ilike 'maintenance%')),
+  (19, 'CHECK', 'Maintenance audit events read and written only with Maintenance access (restrictive rules; the existing rules unchanged)', 'Maintenance events: Maintenance access only [SELECT, RESTRICTIVE], Maintenance events: written with Maintenance access only [INSERT, RESTRICTIVE]',
+      (select coalesce(string_agg(policyname || ' [' || cmd || ', ' || permissive || ']', ', ' order by policyname), 'missing') from pg_policies where schemaname = 'audit' and tablename = 'events' and policyname ilike 'maintenance%')),
   (20, 'CHECK', 'change polling names Maintenance only to roles with Maintenance access', 'yes',
       (select case when prosrc like '%maintenance_filter%' and prosrc like '%private.can(''maintenance'', ''view'')%' then 'yes' else 'no' end
        from pg_proc where oid = to_regprocedure('private.changed_modules(timestamp with time zone)')))

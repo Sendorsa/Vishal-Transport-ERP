@@ -17,13 +17,13 @@ import { SimpleSelect } from "@/components/shared/simple-select"
 import { StatusBadge } from "@/components/shared/status-badge"
 import { ExpenseImportPanel } from "./expense-import"
 import { assembleSystemBackup, backupFileName } from "@/lib/backup/assemble-system-backup"
-import { assembleCsvExport, csvExportFileName } from "@/lib/backup/csv-export"
-import { fetchBackup, fetchLocalExpenseCounts, fetchRestorePlan, useAdminAction, useRestoreBackup, useSettings, useSetupTankerMasters, useUpdateSettings } from "@/lib/api/hooks"
+import { buildBusinessTables, businessExportFileName, businessExportZip } from "@/lib/backup/business-export"
+import { fetchBackup, fetchBusinessData, fetchLocalExpenseCounts, fetchRestorePlan, useAdminAction, useRestoreBackup, useSettings, useSetupTankerMasters, useUpdateSettings } from "@/lib/api/hooks"
 import { isSharedBackend } from "@/lib/api/client"
 import { can as roleCan, hasOwnerAuthority } from "@/lib/permissions"
 import { useCan, useRole, useSession } from "@/lib/app-state"
 import { STATES } from "@/lib/constants"
-import { formatDate } from "@/lib/format"
+import { formatDate, todayISO } from "@/lib/format"
 import { can as canRole, ROLES, type Resource } from "@/lib/permissions"
 import { storageUsage } from "@/lib/storage/local-store"
 import type { ExpenseRestorePlan } from "@/lib/api/bootstrap"
@@ -433,8 +433,9 @@ async function downloadBackup(prefix = "vishal-erp-backup") {
  * GET /api/erp/backup — Dev only on the server — and downloaded only when every table's count, the manifest re-check and
  * the JSON check pass; otherwise it says why and saves nothing. Restore: scripts/restore-system-backup.ts (a local
  * database only). Not in it: Supabase Auth (tokens) and Storage file contents (listed only).
- * Export Complete Database (CSV) (owner, 4 Dec 2026): the same verified rows as one CSV per table in a ZIP with a
- * manifest (src/lib/backup/csv-export.ts) — for reading and analysis; restore uses the JSON.
+ * Export Complete Database (CSV) (owner, 4 Dec 2026): the BUSINESS data as the ERP presents it — one CSV per module list
+ * (readable labels, names not ids, the screens' derived figures) in a ZIP (src/lib/backup/business-export.ts), read
+ * through the ERP's own API. For reading and analysis; it is not the database's tables and doesn't restore.
  */
 function CompleteBackupButtons() {
   const [busy, setBusy] = useState<{ kind: "json" | "csv"; text: string } | null>(null)
@@ -454,15 +455,19 @@ function CompleteBackupButtons() {
         if (!res.ok || !body) throw new Error(body?.error?.message ?? `The backup request failed (${res.status}).`)
         return body
       }
-      const progress = (done: number, total: number, table: string) => setBusy({ kind, text: table ? `${done + 1} / ${total} · ${table}` : kind === "csv" ? "Packaging…" : "Checking…" })
+      const progress = (done: number, total: number, table: string) => setBusy({ kind, text: table ? `${done + 1} / ${total} · ${table}` : "Checking…" })
       if (kind === "json") {
         const backup = await assembleSystemBackup(fetchPart, progress)
         save(new Blob([backup.text], { type: "application/json" }), backupFileName(backup.manifest.exported_at))
         toast.success(`Complete backup downloaded: ${backup.tables} tables, ${backup.rows.toLocaleString("en-IN")} rows.`)
       } else {
-        const csv = await assembleCsvExport(fetchPart, progress)
-        save(new Blob(csv.zip, { type: "application/zip" }), csvExportFileName(csv.manifest.exported_at))
-        toast.success(`Complete CSV export downloaded: ${csv.tables} tables, ${csv.rows.toLocaleString("en-IN")} rows — one CSV per table and a manifest, in one ZIP.`)
+        setBusy({ kind, text: "Reading every module…" })
+        const data = await fetchBusinessData()
+        setBusy({ kind, text: "Packaging…" })
+        const at = new Date()
+        const csv = businessExportZip(buildBusinessTables(data, todayISO()), at)
+        save(new Blob(csv.zip, { type: "application/zip" }), businessExportFileName(at))
+        toast.success(`Business data exported: ${csv.tables.length} CSV files, ${csv.rows.toLocaleString("en-IN")} rows, organised by module in one ZIP.`)
       }
     } catch (e) {
       toast.error(e instanceof Error ? e.message : String(e), { duration: 15000 })
@@ -482,7 +487,7 @@ function CompleteBackupButtons() {
         <Button variant="outline" size="sm" onClick={() => run("csv")} disabled={busy !== null}>
           <Download /> {busy?.kind === "csv" ? `Exporting… ${busy.text}` : "Export Complete Database (CSV)"}
         </Button>
-        <p className="text-xs text-muted-foreground">The same complete, checked data as one CSV file per table in a ZIP, with a manifest — for Excel and analysis. Restore uses the JSON backup.</p>
+        <p className="text-xs text-muted-foreground">Every module&apos;s records as the ERP shows them — vehicles, customers, diesel, fuel stations, AdBlue, tyres, expenses, invoices, payments and more — one CSV per list, in one ZIP, for Excel and analysis. Restore uses the JSON backup.</p>
       </div>
     </div>
   )

@@ -46,8 +46,8 @@ from (values
          union all
          select 'action ' || v from unnest(array['CREATED', 'UPDATED', 'DELETED', 'ARCHIVED', 'RESTORED']) v
          where not exists (select 1 from pg_enum e where e.enumtypid = to_regtype('audit.action')::oid and e.enumlabel = v)) m)),
-  (10, 'INFO', 'EMP 1 role value and profile (20261129000000 / 20261129000100) — not needed while Maintenance is Dev only; needed before releasing it to EMP 1', 'present',
-      case when exists (select 1 from pg_enum where enumtypid = to_regtype('public.erp_role')::oid and enumlabel = 'EMP1')
+  (10, 'CHECK', 'Expense (20261128000000) and EMP 1 role + profile (20261129000000 / 20261129000100) applied — they would refuse to run after Maintenance', 'present',
+      case when to_regclass('expense.entries') is not null and exists (select 1 from pg_enum where enumtypid = to_regtype('public.erp_role')::oid and enumlabel = 'EMP1')
                 and to_regprocedure('private.expense_section_ok(text)') is not null then 'present' else 'missing' end),
   (11, 'CHECK', 'module_resource in the form the migration extends (one else ''audit'', immutable, empty search_path)', 'yes',
       coalesce((select case when provolatile = 'i' and proconfig = array['search_path=""'] and prosrc not like '%''Maintenance''%'
@@ -59,8 +59,9 @@ from (values
                         where not exists (select 1 from pg_attribute a where a.attrelid = to_regclass('storage.buckets') and a.attname = col and not a.attisdropped)) then 'bucket settings missing'
            when not (select relrowsecurity from pg_class where oid = to_regclass('storage.objects')) then 'row level security off'
            else 'present' end),
-  (13, 'CHECK', 'the role running the migrations reads storage.objects past its row level security (the attachment checks need it)', 'yes',
-      (select case when rolsuper or rolbypassrls then 'yes' else 'no' end from pg_roles where rolname = current_user)),
+  (13, 'CHECK', 'the role running the migrations reads storage.objects / storage.buckets fully (SELECT, and superuser or BYPASSRLS) — the attachment checks and file cleanup need it', 'yes',
+      (select case when (rolsuper or rolbypassrls) and has_table_privilege(current_user, 'storage.objects', 'SELECT') and has_table_privilege(current_user, 'storage.buckets', 'SELECT')
+                   then 'yes' else 'no' end from pg_roles where rolname = current_user)),
   (14, 'CHECK', 'Maintenance not applied yet: tables, functions, triggers, permission rows', 'none',
       coalesce((select string_agg(x, ', ') from (
          select t as x from unnest(array['ops.maintenance_masters', 'ops.maintenance_invoices', 'ops.maintenance_invoice_items',

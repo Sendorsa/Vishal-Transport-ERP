@@ -58,19 +58,35 @@ snapshot. A write after its table was exported is simply not in the file; a writ
 fails that table's checksum and the export stops ("export again"). Otherwise it says why and saves **nothing**. Pages of
 ≤ 2,000 rows / ~1.5 MB (a table without a primary key pages by position).
 
-### Settings → Data → Export Complete Database (CSV)
+### Settings → Data → Export Complete Database (CSV) — the business data export
 
-Dev only, next to the JSON button (4 Dec 2026). The **same data** as the JSON backup — the same `/api/erp/backup`
-endpoint, the same discovered tables, every table checked against the manifest's count and checksum — written as one
-ZIP (`vishal-erp-complete-csv-<time>.zip`): one `<schema>.<table>.csv` per table (every row, every column), plus
-`_README.txt`, `_manifest.csv` (every table: file, rows, columns, primary key, status), `_columns.csv` (every column and
-its type) and `_manifest.json` (the full manifest: checksums, skipped schemas, Storage list). It follows the app's CSV
-convention (`src/lib/csv.ts`): RFC 4180 quoting, plain values. Database specifics: headers are the column names; NULL
-is an empty unquoted field and empty text is `""`; numbers exactly as stored (never rounded); timestamps in UTC ISO 8601;
-booleans `true` / `false`; arrays and JSON as JSON text; bytea as `\x…` hex; UTF-8 with a byte-order mark (for Excel).
-**For reading and analysis — restore uses the JSON file.** Limits: stored (uncompressed) ZIP up to 4 GB / 65,535 files.
-Opening a CSV in Excel can display long numbers in scientific notation or drop leading zeros, and a text value starting
-with `=` is shown as a formula — the file itself holds the exact value; use Data → From Text/CSV to import as text.
+Dev only, next to the JSON button (owner, 4 Dec 2026). **Not the database's tables:** the ERP's business data as its
+screens present it, one CSV per module list, in one ZIP (`vishal-erp-business-data-<time>.zip`, built in the browser by
+`src/lib/backup/business-export.ts`). It reads every list through the ERP's own API (`api.*.list()`), so it is exactly
+what the signed-in role may see, as the screens get it: each fill's / AdBlue entry's customer from the vehicle's
+assignment on its date, tanker fills saved without a rate at the tanker's average cost, AdBlue stock draws at FIFO cost.
+
+- **Folders:** `operations/` (customers, route rates, vehicles, assignment / driver / company / status histories, resolved
+  document alerts, drivers, trips), `fuel/` (diesel entries, fuel stations and their monthly ledger, tankers and their
+  monthly ledger, loads, outside dispenses, transfers & adjustments, industrial supply and its tankers), `adblue/`
+  (entries, purchases, vendors' accounts, payments and allocations), `vehicle-service/` (tyre invoices, invoice lines,
+  payments, allocations, masters), `expense/` (Road Tax, Insurance, Fitness, Fines, broker bills, payments, allocations,
+  accounts), `finance/` (invoices, invoice lines, payments, receipt allocations), `settings/` (companies, vehicle types,
+  payment categories, tax settings, month locks); `_contents.csv` lists every file, its module and row count;
+  `_README.txt` the conventions and what isn't included.
+- **Columns** are the screens' labels (Vehicle Number, Deployed at, KM since last fill, Closing Balance…); ids are
+  resolved to names; derived figures come from the same domain functions as the pages (`previousOdometers` /
+  `fillMileage`, `stationLedger`, `valueTankers` / `tankerLedger`, `invoiceViews`, `tyreTotals` / `invoicePay`,
+  `purchasePay`, `billOutstanding` / `brokerAccounts`, `validityOf`, `currentDeployment`).
+- **One-to-many** data has its own file (lines, allocations, histories), so no total is repeated on several rows. Every
+  record is included — archived, inactive, ended and historical ones too; nothing is filtered by status or period.
+- **Format:** the app's CSV convention (`src/lib/csv.ts`: RFC 4180 quoting, plain numbers, no ₹ or thousands
+  separators), UTF-8 with a byte-order mark; dates `YYYY-MM-DD`, months `YYYY-MM`, times marked (UTC) in ISO 8601 UTC.
+- **Not included** (named in `_README.txt`): the audit trail, accounts / roles / customer access, Expense import batches,
+  the internal "Diesel Tanker" fuel source, Maintenance (paused, demo data only), Supabase Auth / Storage / schema objects.
+- `npm run check:business-export` checks it against the ERP (labels, completeness, values, totals, restricted roles,
+  20,000+ fills). **For reading and analysis — restore uses the JSON file.** Limits: stored ZIP up to 4 GB. Excel may
+  show long numbers in scientific notation; import with Data → From Text/CSV to keep text as text.
 
 ### SQL alternative
 

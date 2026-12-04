@@ -8,6 +8,7 @@ import { useMemo } from "react"
 import { keepPreviousData, useMutation, useQueries, useQuery, useQueryClient, type UseQueryResult } from "@tanstack/react-query"
 import { toast } from "sonner"
 import { api } from "./client"
+import { loadBusinessData } from "@/lib/backup/business-export"
 import { PossibleDuplicateError } from "./index"
 import { withVersions } from "@/lib/versions"
 import { useCan, useCompanyScope, useRole, useToday } from "@/lib/app-state"
@@ -510,6 +511,9 @@ export const fetchLocalExpenseCounts = () => api.admin.localExpenseCounts()
 
 /** The full backup file, for download (one-off read, not cached). */
 export const fetchBackup = () => api.admin.exportBackup()
+
+/** Every module's list, for the business CSV export (one-off reads through the API, not cached). */
+export const fetchBusinessData = () => loadBusinessData(api)
 
 /** What a restore would do to this browser's Expense data (one-off read when a file is picked). */
 export const fetchRestorePlan = (data: unknown) => api.admin.restorePlan(data)

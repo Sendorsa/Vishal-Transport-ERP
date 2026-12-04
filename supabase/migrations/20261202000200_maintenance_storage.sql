@@ -8,16 +8,19 @@
 -- anything else. Object names are `invoices/{invoice_id}/{attachment_id}.{ext}`, built from ids (never the original file
 -- name), and every object must belong to an attachment row (ops.maintenance_attachments):
 -- Maintenance is Dev only for now (owner, 3 Dec 2026: no `maintenance` permission row), so today only Dev passes these:
---   read     — Maintenance `view`, and the attachment is STORED (or your own upload still PENDING); the Owner and Dev
---              also see a file queued for removal (the Storage API reads before it deletes). Signed links need this.
+--   read     — Maintenance `view`, and the attachment is STORED (or your own upload still PENDING); a role with
+--              Maintenance `delete` also sees a file queued for removal (the Storage API reads before it deletes).
+--              Signed links need this.
 --   upload   — Maintenance `create` or `edit`: only your own PENDING attachment's path, within 24 h, on an active
 --              invoice in an open month. Never overwritten (no UPDATE rule; uploads use upsert: false).
---   delete   — the Owner and Dev only (private.can(…, 'delete')), and only a file that is queued for removal
+--   delete   — Maintenance `delete` only (private.can(…, 'delete'): Dev today; never the Employee or EMP 1), and only a file that is queued for removal
 --              (ops.maintenance_storage_purges) and that no live attachment uses. So no one removes a live file, and
 --              no role without `delete` removes any — not through the app, the Storage API or SQL.
 -- Files are removed ONLY through the Storage API (Supabase blocks SQL deletes from storage tables): the app claims due
 -- queue rows (maintenance_purge_claim), calls Storage remove(), then reports each (maintenance_purge_finish) — a row is
--- completed only once the object is confirmed gone; failures are retried with backoff (2^attempts minutes, ≤ 24 h).
+-- completed only once the object is confirmed gone — and only when the database can really see storage.objects
+-- (private.maintenance_storage_readable; this migration refuses to run otherwise); failures are retried with backoff
+-- (2^attempts minutes, ≤ 24 h).
 -- Archive and restore never touch a file: only permanent deletion or an expired upload queues one.
 --
 -- Additive: one bucket row, three policies on storage.objects, six functions. Rollback:
@@ -27,15 +30,20 @@ begin;
 
 do $$
 begin
+  if to_regclass('ops.maintenance_attachments') is null or to_regclass('ops.maintenance_storage_purges') is null
+     or to_regprocedure('private.maintenance_attachment_guard()') is null or to_regprocedure('private.maintenance_storage_readable()') is null then
+    raise exception 'Maintenance storage migration stopped: apply 20261202000100_maintenance_schema.sql first. Nothing was changed.';
+  end if;
+  -- The cleanup functions below decide "the file is gone" from storage.objects as the role running this (their owner):
+  -- it must read the table past its row level security, or an existing file would look deleted (review, 3 Dec 2026).
+  if not private.maintenance_storage_readable() then
+    raise exception 'Maintenance storage migration stopped: the role running it (%) can''t read storage.objects / storage.buckets past their row level security (needs SELECT and superuser or BYPASSRLS). Nothing was changed.', current_user;
+  end if;
   if exists (select 1 from storage.buckets where id = 'maintenance-bills')
      or exists (select 1 from pg_policies where schemaname = 'storage' and tablename = 'objects' and policyname ilike 'maintenance%')
      or to_regprocedure('private.maintenance_object_ok(text,text)') is not null
      or to_regprocedure('private.maintenance_purge_claim(integer)') is not null then
     raise exception 'Maintenance storage migration stopped: it is already applied (fully or partly). Nothing was changed.';
-  end if;
-  if to_regclass('ops.maintenance_attachments') is null or to_regclass('ops.maintenance_storage_purges') is null
-     or to_regprocedure('private.maintenance_attachment_guard()') is null then
-    raise exception 'Maintenance storage migration stopped: apply 20261202000100_maintenance_schema.sql first. Nothing was changed.';
   end if;
   if exists (select col from unnest(array['id', 'name', 'public', 'file_size_limit', 'allowed_mime_types']) col
              where not exists (select 1 from pg_attribute a where a.attrelid = 'storage.buckets'::regclass and a.attname = col and not a.attisdropped))
@@ -62,7 +70,7 @@ language sql stable security definer set search_path = '' as $$
       ((select private.can('maintenance', 'create')) or (select private.can('maintenance', 'edit'))) and exists (
         select 1 from ops.maintenance_attachments a join ops.maintenance_invoices i on i.id = a.invoice_id
         where a.storage_path = p_name and a.status = 'PENDING' and a.uploaded_by = private.current_profile_id()
-          and a.created_at > clock_timestamp() - interval '24 hours' and i.status = 'ACTIVE' and private.month_open(i.date))
+          and a.created_at > now() - interval '24 hours' and i.status = 'ACTIVE' and private.month_open(i.date))
     when 'delete' then
       (select private.can('maintenance', 'delete'))
       and exists (select 1 from ops.maintenance_storage_purges q where q.storage_path = p_name and q.completed_at is null)
@@ -108,7 +116,7 @@ begin
   return n;
 end $$;
 
--- Claims up to p_limit due queue rows for 2 minutes (a crashed run is picked up again after that). The Owner and Dev.
+-- Claims up to p_limit due queue rows for 2 minutes (a crashed run is picked up again after that). Maintenance `delete`.
 create function private.maintenance_purge_claim(p_limit integer default 10) returns table (id bigint, storage_path text)
 language plpgsql security definer set search_path = '' as $$
 begin
@@ -146,6 +154,12 @@ begin
   if q.completed_at is not null then
     return 'completed';
   end if;
+  -- "Gone" is believed only from a full view of Storage: the owner reads it past row level security, and the bucket row
+  -- itself is visible. Otherwise the row is never completed (an error, the claim kept for its 2 minutes).
+  if not private.maintenance_storage_readable() or not exists (select 1 from storage.buckets b where b.id = q.bucket_id) then
+    raise exception 'The removal of % can''t be verified: the database can''t read Supabase Storage. The file stays queued.', q.storage_path
+      using errcode = 'insufficient_privilege';
+  end if;
   if p_error is null and not exists (select 1 from storage.objects o where o.bucket_id = q.bucket_id and o.name = q.storage_path) then
     update ops.maintenance_storage_purges set completed_at = clock_timestamp(), claimed_until = null, last_error = null where id = p_id;
     return 'completed';
@@ -157,7 +171,7 @@ begin
   return 'retry';
 end $$;
 
--- "Retry now" for failed rows (the Owner and Dev).
+-- "Retry now" for failed rows (Maintenance `delete`).
 create function private.maintenance_purge_retry(p_ids bigint[]) returns integer
 language plpgsql security definer set search_path = '' as $$
 declare
@@ -172,7 +186,7 @@ begin
   return n;
 end $$;
 
--- Reconciliation (the Owner and Dev): a file in the bucket for more than 24 hours that no live attachment uses and that
+-- Reconciliation (Maintenance `delete`): a file in the bucket for more than 24 hours that no live attachment uses and that
 -- isn't queued yet is queued (e.g. an upload whose row was rolled back).
 create function private.maintenance_enqueue_orphans() returns integer
 language plpgsql security definer set search_path = '' as $$
@@ -181,6 +195,9 @@ declare
 begin
   if not private.can('maintenance', 'delete') then
     raise exception 'Your role can''t remove maintenance files.' using errcode = 'insufficient_privilege';
+  end if;
+  if not private.maintenance_storage_readable() then
+    raise exception 'Orphan files can''t be listed: the database can''t read Supabase Storage.' using errcode = 'insufficient_privilege';
   end if;
   insert into ops.maintenance_storage_purges (storage_path, attachment_id, invoice_id, reason, requested_by)
   select o.name, coalesce(nullif(split_part(split_part(o.name, '/', 3), '.', 1), ''), '?'), coalesce(nullif(split_part(o.name, '/', 2), ''), '?'),

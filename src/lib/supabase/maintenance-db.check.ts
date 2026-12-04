@@ -117,19 +117,32 @@ async function main() {
     await noStorage.exec("rollback")
     assert.equal((await noStorage.query<{ t: string | null }>(`select to_regclass('ops.maintenance_invoices')::text t`)).rows[0].t, null, "…nothing changed")
     await noStorage.close()
-    // EMP 1 is no prerequisite while Maintenance is Dev only (owner, 3 Dec 2026): it applies before 20261129.
-    // EMP 1 is no prerequisite while Maintenance is Dev only (owner, 3 Dec 2026): it applies before 20261129.
+    // Order (review, 3 Dec 2026): Expense and EMP 1 check the exact text of the functions M1 extends, so M1 must come after
+    // them — without them, M1 stops (and 35 says STOP).
     const noEmp1 = await build((f) => f < "20261129")
     const pre = (await noEmp1.exec(read(RO, "35-maintenance-preflight.sql"))).at(-1)!.rows as Check[]
-    assert.deepEqual(stops(pre), [], "35: every CHECK OK without EMP 1 (Dev only)")
-    // A role other than DEV holding '*' would get Maintenance without any row: M1 stops.
-    await noEmp1.exec(`insert into core.role_permissions (role, permission) values ('OWNER', '*')`)
-    assert.ok(stops((await noEmp1.exec(read(RO, "35-maintenance-preflight.sql"))).at(-1)!.rows as Check[]).some((x) => x.startsWith("21 ")), "35 says STOP when the Owner holds '*'")
-    await assert.rejects(noEmp1.exec(read(MIG, M1)), /a role other than DEV holds '\*'/, "M1 stops when another role holds '*'")
+    assert.ok(stops(pre).some((x) => x.startsWith("10 ")), "35 says STOP while EMP 1 is missing")
+    await assert.rejects(noEmp1.exec(read(MIG, M1)), /apply the Expense migration \(20261128000000\) and the EMP 1 role and profile/, "M1 stops without EMP 1")
     await noEmp1.exec("rollback")
-    await noEmp1.exec(`delete from core.role_permissions where role = 'OWNER' and permission = '*'`)
-    await noEmp1.exec(read(MIG, M1))
-    await noEmp1.exec(read(MIG, M2))
+    assert.equal((await noEmp1.query<{ t: string | null }>(`select to_regclass('ops.maintenance_invoices')::text t`)).rows[0].t, null, "…nothing changed")
+    const emptyDiag = (await noEmp1.exec(read(RO, "37-maintenance-assignment-diagnostic.sql"))).at(-1)!.rows as { status: string; detail: string }[]
+    assert.deepEqual(emptyDiag.map((r) => r.status), ["SUMMARY"], "37 answers even with no vehicle at all…")
+    assert.match(emptyDiag[0].detail, /^0 vehicles · 0 OK/, "…and says so")
+    // The other findings: periods with a gap, none open but a cached customer, AdBlue entries in the gap and stamped wrong.
+    await noEmp1.exec(`begin;
+      insert into core.customers (id, code, company_code, name, short_name) values ('g_a', 'GA', 'VT', 'Gamma A', 'GammaA'), ('g_b', 'GB', 'VT', 'Gamma B', 'GammaB');
+      insert into core.vehicles (id, reg_no, company_code, fuel_type, assigned_customer_id) values ('veh_g', 'TN01GG0001', 'VT', 'DIESEL', 'g_a');
+      insert into core.vehicle_assignments (vehicle_id, customer_id, start_date, end_date, status) values
+        ('veh_g', 'g_a', '2025-01-01', '2025-03-31', 'ENDED'), ('veh_g', 'g_b', '2025-05-01', '2025-06-30', 'ENDED');
+      insert into fuel.adblue_entries (id, source, vehicle_id, customer_id, date, closing_km, quantity_litres, vendor_name, rate, payment_mode) values
+        ('adb_gap', 'DIRECT', 'veh_g', 'g_a', '2025-04-15', 1000, 10, 'Pump', 90, 'CASH'),
+        ('adb_stamp', 'DIRECT', 'veh_g', 'g_b', '2025-02-10', 900, 10, 'Pump', 90, 'CASH');
+      ${sysEv("CREATED", "Customers", "Customer", "g_a")} ${sysEv("CREATED", "Customers", "Customer", "g_b")} ${sysEv("CREATED", "Vehicles", "Vehicle", "veh_g")}
+      ${sysEv("CREATED", "AdBlue", "AdBlue entry", "adb_gap")} ${sysEv("CREATED", "AdBlue", "AdBlue entry", "adb_stamp")}
+      commit;`)
+    const gDiag = (await noEmp1.exec(read(RO, "37-maintenance-assignment-diagnostic.sql"))).at(-1)!.rows as { status: string; gap_count: number; fuel_outside_history: number; fuel_stamp_mismatch: number; cached_customer: string; open_assignment: string }[]
+    assert.deepEqual(gDiag.map((r) => r.status), ["SUMMARY", "NO_OPEN_PERIOD, HISTORY_GAP, FUEL_OUTSIDE_HISTORY, FUEL_STAMP_MISMATCH"], "37: every other finding detected")
+    assert.deepEqual([gDiag[1].gap_count, gDiag[1].fuel_outside_history, gDiag[1].fuel_stamp_mismatch, gDiag[1].cached_customer, gDiag[1].open_assignment], [1, 1, 1, "GammaA (g_a)", "none"], "…with the counts and company details")
     await noEmp1.close()
   }
   const db = await build(beforeMaintenance)
@@ -137,6 +150,21 @@ async function main() {
   assert.deepEqual(stops(await runScript(RO, "35-maintenance-preflight.sql")), [], "35 preflight: every CHECK OK before the migrations")
   await assert.rejects(db.exec(read(MIG, M2)), /apply 20261202000100_maintenance_schema.sql first/, "M2 before M1 stops")
   await db.exec("rollback")
+  // A role other than DEV holding '*' would get Maintenance without any row: 35 and M1 stop.
+  await db.exec(`insert into core.role_permissions (role, permission) values ('OWNER', '*')`)
+  assert.ok(stops(await runScript(RO, "35-maintenance-preflight.sql")).some((x) => x.startsWith("21 ")), "35 says STOP when the Owner holds '*'")
+  await assert.rejects(db.exec(read(MIG, M1)), /a role other than DEV holds '\*'/, "M1 stops when another role holds '*'")
+  await db.exec("rollback")
+  await db.exec(`delete from core.role_permissions where role = 'OWNER' and permission = '*'`)
+  // Storage must be fully readable by the role running the migrations (no row level security in its way): a role
+  // without BYPASSRLS can't run M1 or M2, and the check function says no for it (review, 3 Dec 2026).
+  await db.exec(`create role limited_runner nologin; grant usage on schema core, ops, private, storage, audit, expense to limited_runner;
+    grant select on core.role_permissions, storage.objects, storage.buckets to limited_runner;`)
+  assert.equal(((await runScript(RO, "35-maintenance-preflight.sql")).find((r) => r.check_no === 13) as Check).status, "OK", "35 row 13 OK for the SQL Editor's role")
+  await db.exec("set role limited_runner")
+  await assert.rejects(db.exec(read(MIG, M1)), /can't read storage\.objects \/ storage\.buckets past their row level security/, "M1 refuses a role that can't see every Storage row")
+  await db.exec("rollback")
+  await db.exec("reset role")
   const moduleNames = ((await db.query(`select m[1] n from pg_proc, regexp_matches(prosrc, 'when ''([^'']+)'' then', 'g') m where oid = 'private.module_resource(text)'::regprocedure`)).rows as { n: string }[]).map((r) => r.n)
   const mapOf = async () => Object.fromEntries(await Promise.all([...moduleNames, "Maintenance", "Nope"].map(async (n) => [n, ((await db.query(`select private.module_resource($1) r`, [n])).rows[0] as { r: string }).r])))
   const mapBefore = await mapOf()
@@ -144,6 +172,12 @@ async function main() {
   const tyreRows = async () => JSON.stringify((await db.query(`select role::text, permission from core.role_permissions where permission like 'tyres%' order by 1, 2`)).rows)
   const tyreBefore = await tyreRows()
   await db.exec(read(MIG, M1))
+  await db.exec("grant execute on function private.maintenance_storage_readable() to limited_runner; set role limited_runner")
+  assert.equal((await db.query<{ ok: boolean }>(`select private.maintenance_storage_readable() ok`)).rows[0].ok, false, "the Storage check says no for a role without BYPASSRLS")
+  await assert.rejects(db.exec(read(MIG, M2)), /can't read storage\.objects \/ storage\.buckets past their row level security/, "M2 refuses it too")
+  await db.exec("rollback")
+  await db.exec("reset role")
+  assert.equal((await db.query<{ ok: boolean }>(`select private.maintenance_storage_readable() ok`)).rows[0].ok, true, "…and yes for the SQL Editor's role")
   await db.exec(read(MIG, M2))
   assert.equal(await tyreRows(), tyreBefore, "Tyre's permission rows unchanged by the migrations")
   const mapAfter = await mapOf()
@@ -209,6 +243,7 @@ async function main() {
     await assert.rejects(sqlAs(k, `insert into ops.maintenance_masters (id, kind, name) values ('sup_${k}', 'SUPPLIER', 'Nope ${k}'); ${ev("CREATED", "Maintenance supplier", `sup_${k}`)}`), /row-level security|row level security/, `${k}: adds nothing`)
     assert.deepEqual(await sqlAs(k, `update ops.maintenance_masters set name = 'Renamed' where id = 'sup_dev' returning id`), [], `${k}: edits nothing`)
     assert.equal((await sqlAs(k, `select count(*)::int n from audit.events where module = 'Maintenance'`))[0].n, 0, `${k}: no Maintenance history in the Audit Log`)
+    await assert.rejects(sqlAs(k, ev("UPDATED", "Maintenance invoice", "forged")), /row-level security|row level security/, `${k}: can't write a Maintenance audit event`)
     assert.ok(!(await sqlAs(k, `select m from private.changed_modules(now() - interval '1 hour') m`)).some((x) => x.m === "Maintenance"), `${k}: polling never names Maintenance`)
     await assert.rejects(sqlAs(k, `select private.maintenance_expire_pending()`), /Maintenance access is required/, `${k}: no upload expiry`)
     await assert.rejects(sqlAs(k, `select * from private.maintenance_purge_claim(1)`), /can't remove maintenance files/, `${k}: no file cleanup`)
@@ -257,7 +292,10 @@ async function main() {
   await assert.rejects(sqlAs("EMP", createInvoice({ ...inv1, id: "mnt_x", no: "X1", items: [{ ...I1, id: "li_x", name: "Battery" }] })), /item's current name/, "an item name must be the list entry's current name")
   await assert.rejects(sqlAs("EMP", createInvoice({ ...inv1, id: "mnt_x", no: "X1", supplier: "sup_old", supplierName: "Old Town Motors", items: [{ ...I1, id: "li_x" }] })), /archived: restore it in the list/, "an archived supplier is refused for a new invoice")
   await assert.rejects(sqlAs("EMP", createInvoice({ ...inv1, id: "mnt_x", no: "X1", items: [{ ...I1, id: "li_x", price: -1 }], base: -1 })), /check constraint/, "no negative price")
-  await assert.rejects(sqlAs("EMP", createInvoice({ ...inv1, id: "mnt_x", no: "X1", km: "'1.5'" as never, items: [{ ...I1, id: "li_x" }] })), /invalid input syntax for type integer/, "Service KM is a whole number")
+  await assert.rejects(sqlAs("EMP", createInvoice({ ...inv1, id: "mnt_x", no: "X1", km: "'1.5'" as never, items: [{ ...I1, id: "li_x" }] })), /check constraint/, "Service KM is a whole number (a text parameter)")
+  await assert.rejects(sqlAs("EMP", createInvoice({ ...inv1, id: "mnt_x", no: "X1", km: 1.5, items: [{ ...I1, id: "li_x" }] })), /check constraint/, "…refused, never rounded (a numeric literal)")
+  await assert.rejects(sqlAs("EMP", createInvoice({ ...inv1, id: "mnt_x", no: "X1", rate: 18.125, items: [{ ...I1, id: "li_x" }] })), /check constraint/, "a tax rate with 3 decimals is refused, never rounded")
+  await assert.rejects(sqlAs("EMP", createInvoice({ ...inv1, id: "mnt/../x", no: "X1", items: [{ ...I1, id: "li_x" }] })), /check constraint/, "an invoice id is a plain token (it is part of every Storage path)")
   // Renames never change saved names; re-saving with the same entry keeps the stored name.
   await sqlAs("EMP", `update ops.maintenance_masters set name = 'Balaji Auto Electricals' where id = 'sup_1'; ${ev("UPDATED", "Maintenance supplier", "sup_1")}
     update ops.maintenance_masters set name = 'Battery (new)' where id = 'itm_1'; ${ev("UPDATED", "Maintenance item", "itm_1")}`)
@@ -300,7 +338,20 @@ async function main() {
   await assert.rejects(sqlAs("EMP", createInvoice(mk("co_4", { vehicle: "veh_2", customer: "cus_a" }))), /no customer on/, "an assignment with no customer → Office only")
   await sqlAs("EMP", createInvoice(mk("co_5", { vehicle: "veh_2", customer: null })))
   await sqlAs("EMP", createInvoice(mk("co_6", { vehicle: "veh_3", customer: null })))
-  await assert.rejects(sqlAs("EMP", `update ops.maintenance_invoices set customer_id = 'cus_a', office = false where id = 'co_6'; ${ev("UPDATED", "Maintenance invoice", "co_6", { reason: "Fix company" })}`), /no customer on/, "changing the company is checked again")
+  await assert.rejects(sqlAs("EMP", `update ops.maintenance_invoices set customer_id = 'cus_a', office = false where id = 'co_5'; ${ev("UPDATED", "Maintenance invoice", "co_5", { reason: "Fix company" })}`), /no customer on/, "changing the company is checked again")
+  // A vehicle with NO assignment row: the app infers its customer (periodsOf → inferAssignments); the database accepts
+  // the app's answer rather than contradicting it (review, 3 Dec 2026) — and 37 lists such vehicles.
+  await sqlAs("EMP", createInvoice(mk("co_7", { vehicle: "veh_3", customer: "cus_a" })))
+  await sqlAs("EMP", `update ops.maintenance_invoices set customer_id = null, office = true where id = 'co_7'; ${ev("UPDATED", "Maintenance invoice", "co_7", { reason: "Office after all" })}`)
+  // 37 is ONE statement (the SQL Editor shows its rows) and always answers: a SUMMARY row, then one row per vehicle.
+  const diagRun = await db.exec(read(RO, "37-maintenance-assignment-diagnostic.sql"))
+  assert.equal(diagRun.length, 1, "37 is a single SELECT")
+  const diag = diagRun[0].rows as { status: string; vehicle_id: string | null; cached_customer: string | null; open_assignment: string | null; detail: string }[]
+  assert.equal(diag[0].status, "SUMMARY")
+  assert.match(diag[0].detail, /^3 vehicles · 1 OK · NO_HISTORY 1 · CACHE_MISMATCH 1 · NO_OPEN_PERIOD 0 · HISTORY_GAP 0 · FUEL_OUTSIDE_HISTORY 0 · FUEL_STAMP_MISMATCH 0 · assignment rows 3$/, "37 SUMMARY counts")
+  assert.deepEqual(diag.slice(1).map((r) => `${r.status} ${r.vehicle_id}`), ["CACHE_MISMATCH veh_1", "NO_HISTORY veh_3", "OK veh_2"],
+    "37: veh_1's cached customer (none) differs from its open assignment; veh_3 has no assignment history; veh_2 is consistent")
+  assert.deepEqual([diag[1].cached_customer, diag[1].open_assignment], ["none", `Jamna (cus_b) since ${MONTH_START}`], "…with readable company details")
 
   /* ================================================================ T-6 month locks (as Tyre) */
   await assert.rejects(sqlAs("EMP", createInvoice(mk("ml_1", { date: PREV, customer: "cus_a" }))), /row-level security|row level security/, "Employee: no new invoice in a closed month")
@@ -470,6 +521,13 @@ async function main() {
     await sqlAs("EMP", upload("co_5", "a_r1"))
     await sqlAs("EMP", confirm("a_r1"))
     await sqlAs("EMP", att("a_r2", "co_5", { ext: "pdf" }))
+    // An ARCHIVED invoice with items and attachments must not stop a reset (review, 3 Dec 2026).
+    await sqlAs("DEV", `update ops.maintenance_invoices set status = 'ARCHIVED' where id = 'co_5'; ${ev("ARCHIVED", "Maintenance invoice", "co_5", { reason: "Before the reset" })}`)
+    // 02 backup: the attachment rows, and the bill files in its Storage list (the files themselves are downloaded apart).
+    const backup = ((await db.exec(read(SCRIPTS, "02-backup-business-data.sql"))).at(-1)!.rows[0] as { backup: { row_counts: Record<string, number>; storage: { contents_included: boolean; objects: { bucket: string; path: string }[] } } }).backup
+    assert.equal(backup.row_counts["ops.maintenance_attachments"], await count(`select count(*) from ops.maintenance_attachments`), "02 backs up the attachment rows")
+    assert.equal(backup.storage.contents_included, false, "02 never claims the file contents")
+    assert.ok(backup.storage.objects.some((o) => o.bucket === "maintenance-bills" && o.path === "invoices/co_5/a_r1.jpg"), "02 lists the stored bill files")
     const queueBefore = await count(`select count(*) from ops.maintenance_storage_purges`)
     // 03 (the go-live reset) on a copy of this database: the same outcome.
     const copy = new PGlite({ loadDataDir: await db.dumpDataDir(), extensions: { btree_gist } })
