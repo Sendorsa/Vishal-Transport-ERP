@@ -6,6 +6,7 @@
  */
 import assert from "node:assert/strict"
 import { checkTanker, setRole, storage } from "./test-browser"
+import type { Role } from "@/lib/types"
 
 async function main() {
   const { api } = await import("./index")
@@ -93,8 +94,37 @@ async function main() {
   assert.deepEqual(shown("DEV"), NAV_ITEMS.map((i) => i.title))
   // Finance → Payments for the Owner (owner, 18 Nov 2026) — Invoices and Reports stay hidden; the Employee unchanged.
   // Operations → Vehicles for the Owner and the Employee (21 Nov 2026) — Customers and Trips stay hidden.
-  assert.deepEqual(shown("OWNER"), ["Customers", "Vehicles", "Drivers", ...fuel, "Tyre", ...expense, "Payments", "Audit Log"], "OWNER sidebar: Operations → Vehicles + Drivers + Fuel + Vehicle Service → Tyre + Expense (all five, 28 Nov 2026) + Finance → Payments + Audit Log; no Settings, no other item")
-  assert.deepEqual(shown("OWNER"), ["Customers", "Vehicles", "Drivers", "Fuel Stations", "Diesel", "Diesel Tankers", "AdBlue", "Tyre", "Road Tax", "Insurance", "Fitness", "Fines", "Broker Charges", "Payments", "Audit Log"])
+  // System → Settings for the Owner (owner, 4 Dec 2026): Dev and the Owner see it; the Employee, EMP 1 and the AdBlue profiles never.
+  assert.deepEqual(shown("OWNER"), ["Customers", "Vehicles", "Drivers", ...fuel, "Tyre", ...expense, "Payments", "Settings", "Audit Log"], "OWNER sidebar: Operations → Vehicles + Drivers + Fuel + Vehicle Service → Tyre + Expense (all five, 28 Nov 2026) + Finance → Payments + Settings + Audit Log; no other item")
+  assert.deepEqual(shown("OWNER"), ["Customers", "Vehicles", "Drivers", "Fuel Stations", "Diesel", "Diesel Tankers", "AdBlue", "Tyre", "Road Tax", "Insurance", "Fitness", "Fines", "Broker Charges", "Payments", "Settings", "Audit Log"])
+  {
+    const { navFor } = await import("@/components/layout/nav")
+    const SETTINGS: [Role, boolean][] = [["DEV", true], ["OWNER", true], ["EMP1", false], ["EMPLOYEE", false], ["TATA_ADBLUE", false], ["ADBLUE", false]]
+    for (const [role, allowed] of SETTINGS) {
+      assert.equal(shown(role).includes("Settings"), allowed, `${role}: Settings in the sidebar ${allowed ? "shown" : "hidden"}`)
+      assert.equal(navFor(role).some((i) => i.href === "/settings"), allowed, `${role}: Settings in the phone drawer (More) ${allowed ? "shown" : "hidden"}`)
+      assert.equal(can(role, "settings"), allowed, `${role}: settings permission ${allowed ? "allowed" : "denied"}`)
+      assert.equal(can(role, "settings", "edit"), allowed, `${role}: settings:edit ${allowed ? "allowed" : "denied"}`)
+    }
+    // The Dev-only user provisioning stays Dev's: the Owner reaches Settings, never account or system administration.
+    for (const [role] of SETTINGS) for (const r of ["accounts", "system"] as const) assert.equal(can(role, r), role === "DEV", `${role}: ${r} is Dev only`)
+    // The API: Settings writes and Settings → Data (backup export) — Dev and the Owner; everyone else refused, nothing changed.
+    const tds = (await api.settings.get()).tdsRate
+    for (const [role, allowed] of SETTINGS) {
+      setRole(role)
+      const save = api.settings.update({ tdsRate: tds, sacCode: (await api.settings.get()).sacCode })
+      const backup = api.admin.exportBackup()
+      if (allowed) {
+        await save
+        assert.equal((await backup).format, "vishal-erp-backup", `${role}: Settings → Data backup allowed`)
+      } else {
+        await assert.rejects(save, /permission|can't|Only/i, `${role}: Settings write refused by the API`)
+        await assert.rejects(backup, /Only the Owner or Dev/, `${role}: Settings → Data backup refused by the API`)
+      }
+    }
+    setRole("OWNER")
+    assert.equal((await api.settings.get()).tdsRate, tds, "no refused write changed anything")
+  }
   assert.ok(!shown("OWNER").includes("Invoices") && !shown("OWNER").includes("Reports"), "the Owner's other Finance pages stay out of the sidebar")
   assert.ok(!shown("EMPLOYEE").includes("Payments"), "the Employee's sidebar has no Payments")
   assert.deepEqual(expense, ["Road Tax", "Insurance", "Fitness", "Fines", "Broker Charges"], "Expense: five sections, in order")

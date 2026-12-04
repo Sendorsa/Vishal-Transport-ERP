@@ -81,11 +81,11 @@ export const NAV_ITEMS: NavItem[] = [
 
 /**
  * Sidebar visibility only — not a permission (owner, 4 Nov 2026). Dev sees every item its role can use, unchanged.
- * The Owner and the Employee see only the Fuel and Vehicle Service sections and the Audit Log (Settings and every other
- * section hidden; Tyre added 17 Nov 2026, Expense 25 Nov 2026) — plus Operations → Vehicles (21 Nov 2026) and Drivers (27 Nov 2026) for both, and, for the Owner
- * only, Finance → Payments (owner, 18 Nov 2026); Operations → Customers for the Owner and EMP 1, never the Employee (owner,
+ * The Owner and the Employee see only the Fuel and Vehicle Service sections and the Audit Log (every other section
+ * hidden; Tyre added 17 Nov 2026, Expense 25 Nov 2026) — plus Operations → Vehicles (21 Nov 2026) and Drivers (27 Nov 2026) for both, and, for the Owner
+ * only, Finance → Payments (owner, 18 Nov 2026) and System → Settings (owner, 4 Dec 2026: Dev and the Owner); Operations → Customers for the Owner and EMP 1, never the Employee (owner,
  * 1 Dec 2026: `customersPageAllowed`; under More on phones, `tab: false`); the Audit Log needs the `audit` permission (`navFor`); Settings needs
- * `settings`, which the Employee doesn't have. Hidden modules keep their routes, permissions and API access
+ * `settings`, which only Dev and the Owner have (never the Employee, EMP 1 or the AdBlue profiles). Hidden modules keep their routes, permissions and API access
  * (src/lib/permissions.ts).
  */
 export const showInNav = (role: Role, item: NavItem) =>
@@ -94,8 +94,11 @@ export const showInNav = (role: Role, item: NavItem) =>
     ? PROFILE_NAV.includes(item.href)
     : role === "DEV" || item.group === "Fuel" || item.group === "Vehicle Service" || item.group === "Expense" || item.href === "/audit" || item.href === "/vehicles" || item.href === "/drivers" || (role === "OWNER" && OWNER_EXTRA_NAV.includes(item.href)) || (item.href === "/customers" && customersPageAllowed(role)))
 
-/** Finance pages the Owner sees in the sidebar besides Fuel / Vehicle Service / Audit Log (owner, 18 Nov 2026): Payments only. */
-const OWNER_EXTRA_NAV = ["/payments"]
+/**
+ * Pages the Owner sees in the sidebar besides Fuel / Vehicle Service / Audit Log: Finance → Payments (owner, 18 Nov 2026)
+ * and System → Settings (owner, 4 Dec 2026 — Dev and the Owner; navFor still needs the `settings` permission).
+ */
+const OWNER_EXTRA_NAV = ["/payments", "/settings"]
 
 /** Tata Adblue and Adblue (owner, 11 Nov 2026): AdBlue, then Diesel — nothing else, in the sidebar or on the phone. */
 const PROFILE_NAV = ["/adblue", "/diesel"]

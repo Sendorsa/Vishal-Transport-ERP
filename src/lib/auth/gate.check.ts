@@ -47,7 +47,8 @@ assert.equal(to("/login", OUT), "allow", "the login page is open")
 assert.equal(to("/", ACTIVE), LANDING, "an approved user opening the site lands on Fuel Stations")
 assert.equal(to("/fuel-stations", ACTIVE), "allow")
 assert.equal(to("/dashboard", ACTIVE), "allow", "the Dashboard stays reachable")
-assert.equal(to("/settings/users", ACTIVE), "allow")
+assert.equal(to("/settings/users", { ...ACTIVE, role: "OWNER" }), "allow")
+assert.equal(to("/settings", ACTIVE), LANDING, "no role known: Settings stays closed (fails closed, like every gated page)")
 assert.equal(to("/login", ACTIVE), LANDING, "an approved user isn't shown the login page")
 assert.equal(to("/login?next=%2Fdashboard", ACTIVE), "/dashboard", "…and goes where they were heading")
 assert.equal(to("/login?next=%2F%2Fevil.example", ACTIVE), LANDING, "…never to another site")
@@ -114,7 +115,9 @@ for (const s of [OUT, ACTIVE, NOT_APPROVED, DISABLED, INVITED, UNCONFIGURED])
       const customersPage = r === "/customers" || r.startsWith("/customers/")
       // Vehicle Service → Maintenance (owner, 3 Dec 2026): Dev only while unreleased — every page under /maintenance.
       const maintenancePage = r === "/maintenance" || r.startsWith("/maintenance/")
-      const allowed = maintenancePage ? role === "DEV" : customersPage ? role !== "EMPLOYEE" : !expense.includes(r) || opens(role, r)
+      // System → Settings (owner, 4 Dec 2026): Dev and the Owner — every page under /settings.
+      const settingsPage = r === "/settings" || r.startsWith("/settings/")
+      const allowed = maintenancePage ? role === "DEV" : customersPage ? role !== "EMPLOYEE" : settingsPage ? role === "DEV" || role === "OWNER" : !expense.includes(r) || opens(role, r)
       assert.equal(to(r, s), allowed ? "allow" : LANDING, `${role}: ${r} ${allowed ? "allowed" : "→ Fuel Stations"}`)
       assert.equal(to(`${r}?from=2026-11-01`, s), allowed ? "allow" : LANDING, `${role}: ${r} with a query string`)
     }
@@ -126,6 +129,12 @@ for (const s of [OUT, ACTIVE, NOT_APPROVED, DISABLED, INVITED, UNCONFIGURED])
     assert.equal(to("/customers-report", s), "allow", `${role}: only the Customers pages are gated, not a look-alike path`)
   }
   assert.ok(["/customers", "/customers/new", "/customers/x1"].every((r) => routes.includes(r)), "the three Customers pages exist")
+  // System → Settings by direct URL (owner, 4 Dec 2026): DEV and OWNER allowed; EMP1, EMPLOYEE and the AdBlue profiles refused.
+  assert.ok(["/settings", "/settings/users"].every((r) => routes.includes(r)), "the Settings pages exist")
+  const SETTINGS_URLS = ["/settings", "/settings?tab=data", "/settings/users", "/settings/users?error=x", "/settings/../settings"]
+  for (const [role, home] of [["DEV", "allow"], ["OWNER", "allow"], ["EMP1", LANDING], ["EMPLOYEE", LANDING], ["TATA_ADBLUE", "/adblue"], ["ADBLUE", "/adblue"]] as const)
+    for (const r of SETTINGS_URLS) assert.equal(to(r, { ...ACTIVE, role }), home, `${role}: ${r} ${home === "allow" ? "allowed" : "denied"}`)
+  for (const role of ["EMP1", "EMPLOYEE"] as const) assert.equal(to("/settings-report", { ...ACTIVE, role }), "allow", `${role}: only the Settings pages are gated, not a look-alike path`)
   for (const role of ["TATA_ADBLUE", "ADBLUE"] as const) for (const r of expense) assert.equal(to(r, { ...ACTIVE, role }), "/adblue", `${role}: ${r} refused`)
 }
 
