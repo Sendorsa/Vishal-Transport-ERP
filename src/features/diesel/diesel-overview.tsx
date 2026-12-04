@@ -1,5 +1,6 @@
 "use client"
 
+import { MileageAlertsBadge } from "./mileage-alerts"
 import { useDeferredValue, useMemo, useState } from "react"
 import Link from "next/link"
 import { formatDistanceStrict, parseISO } from "date-fns"
@@ -23,7 +24,7 @@ import { EmptyState, NoAccess, PageSkeleton } from "@/components/shared/misc"
 import { StatsCard } from "@/components/shared/stats-card"
 import { StatusBadge } from "@/components/shared/status-badge"
 import { asOfMonth, statusOn } from "@/domain/status-history"
-import { customerCards, customerSlug, monthLabel, shortMonthLabel, type CustomerCard } from "@/domain/diesel"
+import { customerCards, customerSlug, monthLabel, shortMonthLabel, UNALLOCATED, type CustomerCard } from "@/domain/diesel"
 import { useCan, useRole } from "@/lib/app-state"
 import { inDieselScope } from "@/domain/adblue"
 import { cn, matchesSearch } from "@/lib/utils"
@@ -133,7 +134,11 @@ export function DieselOverview() {
     <div>
       {/* 1. Title + month */}
       <div className="mb-5 space-y-2">
-        <h1 className="text-xl font-semibold tracking-tight md:text-2xl">Diesel</h1>
+        <h1 className="flex items-center gap-2 text-xl font-semibold tracking-tight md:text-2xl">
+          Diesel
+          {/* Mileage alerts (owner, 4 / 5 Dec 2026): unread count, else a dot for read-unresolved, any customer; opens the list. */}
+          <MileageAlertsBadge />
+        </h1>
         <div className="flex flex-wrap items-center gap-3">
           <MonthSelect months={months} value={month} onChange={setMonth} prominent />
           <span className="text-sm text-muted-foreground">{o.inProgress ? `Month to date · ${o.day} days` : "Full month"}</span>
@@ -448,6 +453,7 @@ function CustomerDieselCard({
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-1.5 truncate font-semibold">
               {c.group.shortName}
+              <MileageAlertsBadge scope={{ customerId: c.group.id ?? UNALLOCATED }} />
               {c.group.customer && statusOn(c.group.customer, asOf) !== "ACTIVE" && <StatusBadge status={statusOn(c.group.customer, asOf)} className="h-4.5 px-1.5 text-[10px]" />}
             </div>
             <div className="flex items-center gap-1 text-xs text-muted-foreground">

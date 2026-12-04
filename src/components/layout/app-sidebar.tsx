@@ -25,6 +25,7 @@ import { landingFor } from "@/lib/auth/gate"
 import { hasOwnerAuthority } from "@/lib/permissions"
 import { isSharedBackend } from "@/lib/api/client"
 import { useDocumentAlertCount } from "@/features/vehicles/document-alerts"
+import { alertBadgeLabel, useMileageAlertBadge } from "@/features/diesel/mileage-alerts"
 
 const GROUPS = NAV_GROUPS
 
@@ -76,6 +77,7 @@ export function AppSidebar() {
                         </SidebarMenuBadge>
                       )}
                       {item.href === "/vehicles" && <VehicleDuesBadge />}
+                      {item.href === "/diesel" && <DieselMileageBadge />}
                     </SidebarMenuItem>
                   ))}
                 </SidebarMenu>
@@ -91,6 +93,27 @@ export function AppSidebar() {
       </SidebarFooter>
       <SidebarRail />
     </Sidebar>
+  )
+}
+
+/**
+ * Diesel item (owner, 4 / 5 Dec 2026): the unread mileage alerts of every customer and vehicle as a red count; none unread
+ * but a read one still unresolved, a red dot; otherwise nothing. Loaded only for the roles that add or edit Diesel; the
+ * list, "Mark as read" and "Marked as Read" are on the Diesel page's indicator.
+ */
+function DieselMileageBadge() {
+  const b = useMileageAlertBadge()
+  if (!b.show) return null
+  if (b.show === "DOT")
+    return (
+      <SidebarMenuBadge aria-label={alertBadgeLabel(b)} title={alertBadgeLabel(b)}>
+        <span className="size-2.5 rounded-full bg-red-600" />
+      </SidebarMenuBadge>
+    )
+  return (
+    <SidebarMenuBadge className="bg-red-600 text-white peer-hover/menu-button:text-white peer-data-active/menu-button:text-white" aria-label={alertBadgeLabel(b)}>
+      {b.unread}
+    </SidebarMenuBadge>
   )
 }
 

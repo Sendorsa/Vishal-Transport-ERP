@@ -31,7 +31,7 @@ import { businessUnitLabel, fuelLabel } from "@/lib/constants"
 import { csvField } from "@/lib/csv"
 import { monthKey, round2 } from "@/lib/format"
 import { roleLabel } from "@/lib/permissions"
-import type { AdBlueEntry, AdBluePayment, AdBluePurchase, AdBlueVendor, BrokerAllocation, Broker, Customer, DieselEntry, Driver, Expense, ExpenseMonthLock, ExpenseSection, FuelStation, IndustrialSupply, Invoice, MonthLock, Payment, Role, Settings, Tanker, TankerAdjustment, TankerDispense, TankerLoad, TankerTransfer, Trip, TyreInvoice, TyreMaster, TyrePayment, Vehicle, VehicleAssignment, MaintenanceInvoice, MaintenanceMaster } from "@/lib/types"
+import type { AdBlueEntry, AdBluePayment, AdBluePurchase, AdBlueVendor, BrokerAllocation, Broker, Customer, DieselEntry, Driver, Expense, ExpenseMonthLock, ExpenseSection, FuelStation, IndustrialSupply, Invoice, MonthLock, Payment, Role, Settings, Tanker, TankerAdjustment, TankerDispense, TankerLoad, TankerTransfer, Trip, TyreInvoice, TyreMaster, TyrePayment, Vehicle, VehicleAssignment, MaintenanceInvoice, MaintenanceMaster, MileageAlert } from "@/lib/types"
 import type { api as Api } from "@/lib/api"
 import { zipStored } from "./zip"
 
@@ -60,6 +60,7 @@ export interface BusinessData {
   tyrePayments: TyrePayment[]
   maintenanceMasters: MaintenanceMaster[]
   maintenanceInvoices: MaintenanceInvoice[]
+  mileageAlerts: MileageAlert[]
   expenses: Expense[]
   brokers: Broker[]
   brokerAllocations: BrokerAllocation[]
@@ -332,6 +333,23 @@ export function buildBusinessTables(d: BusinessData, today: string): CsvTable[] 
     const p = prev.get(e.id) ?? null
     return p === null || e.odometerKm === null ? null : e.odometerKm - p
   }
+  // Mileage alerts (owner, 4 / 5 Dec 2026): every flag — unread, marked as read and cleared (the history).
+  tables.push(
+    sheet("fuel/diesel-mileage-alerts.csv", "Fuel → Diesel (mileage alerts)", "Fills flagged for a mileage 1.5 km/L or more from the vehicle's expected mileage: unread, marked as read (not yet resolved) and cleared (resolved).", byDate(d.mileageAlerts), [
+      ["Date", (a) => a.date],
+      ["Vehicle Number", (a) => reg(a.vehicleId)],
+      ["Customer", (a) => cust(a.customerId, "Unallocated")],
+      ["Recorded Mileage (km/L)", (a) => a.recordedKmpl],
+      ["Expected Mileage (km/L)", (a) => a.expectedKmpl],
+      ["Deviation (km/L)", (a) => round2(a.recordedKmpl - a.expectedKmpl)],
+      ["Direction", (a) => (a.recordedKmpl > a.expectedKmpl ? "Higher than expected" : "Lower than expected")],
+      ["Expected From", (a) => (a.basis === "RATED" ? "Rated mileage" : "Recent average (median of earlier fills)")],
+      ["Status", (a) => (a.status === "OPEN" ? "Unread" : a.status === "REVIEWED" ? "Marked as read" : "Cleared (edited or deleted)")],
+      ["Read At (UTC)", (a) => a.reviewedAt],
+      ["Read By", (a) => a.reviewedBy],
+      ["Cleared At (UTC)", (a) => a.resolvedAt],
+    ])
+  )
 
   /* ------------------------------------------------------------------ Fuel: Fuel Stations */
   const stations = [...d.fuelStations].filter((s) => !s.isTanker).sort((a, b) => a.name.localeCompare(b.name))

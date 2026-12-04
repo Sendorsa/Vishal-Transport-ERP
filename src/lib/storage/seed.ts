@@ -55,6 +55,7 @@ import type {
   Vehicle,
   MaintenanceInvoice,
   MaintenanceMaster,
+  MileageAlert,
 } from "@/lib/types"
 
 /* ------------------------------------------------------------------ PRNG (mulberry32) */
@@ -453,6 +454,7 @@ export interface SeedData {
   tyre_payments: TyrePayment[]
   maintenance_masters: MaintenanceMaster[]
   maintenance_invoices: MaintenanceInvoice[]
+  mileage_alerts: MileageAlert[]
   expenses: Expense[]
   brokers: Broker[]
   expense_month_locks: ExpenseMonthLock[]
@@ -911,5 +913,5 @@ export function generateSeedData(today = new Date(), seed = 20260405): SeedData 
     })
   }
 
-  return { settings, customers, vehicles, drivers, trips, diesel_entries: diesel, adblue_entries: [], vehicle_assignments: [], month_locks: [], fuel_stations: structuredClone(DEFAULT_FUEL_STATIONS), adblue_purchases: [], adblue_vendors: [], tanker_loads: [], tanker_dispenses: [], tankers: [], tanker_transfers: [], tanker_adjustments: [], industrial_supplies: [], tyre_masters: defaultRepairTypes(today.toISOString()), tyre_invoices: [], tyre_payments: [], maintenance_masters: [], maintenance_invoices: [], expenses: [], brokers: [], expense_month_locks: [], expense_import_batches: [], broker_allocations: [], adblue_payments: [], invoices, payments }
+  return { settings, customers, vehicles, drivers, trips, diesel_entries: diesel, adblue_entries: [], vehicle_assignments: [], month_locks: [], fuel_stations: structuredClone(DEFAULT_FUEL_STATIONS), adblue_purchases: [], adblue_vendors: [], tanker_loads: [], tanker_dispenses: [], tankers: [], tanker_transfers: [], tanker_adjustments: [], industrial_supplies: [], tyre_masters: defaultRepairTypes(today.toISOString()), tyre_invoices: [], tyre_payments: [], maintenance_masters: [], maintenance_invoices: [], mileage_alerts: [], expenses: [], brokers: [], expense_month_locks: [], expense_import_batches: [], broker_allocations: [], adblue_payments: [], invoices, payments }
 }

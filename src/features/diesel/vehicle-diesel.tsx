@@ -1,5 +1,6 @@
 "use client"
 
+import { MileageAlertsBadge } from "./mileage-alerts"
 import { EditedBadge } from "@/components/shared/audit"
 import { DeleteDialog, RowActions, monthLockedReason } from "@/components/shared/row-actions"
 import { useMemo, useState } from "react"
@@ -156,6 +157,7 @@ export function VehicleDiesel({ slug, month, reg }: { slug: string; month: strin
             <div className="flex flex-wrap items-center gap-2">
               <h1 className="flex items-center gap-2 text-xl font-semibold tracking-tight md:text-2xl">
                 {vehicle.regNo}
+                <MileageAlertsBadge scope={{ vehicleId: vehicle.id }} />
                 <FuelBadge fuel={vehicle.fuelType} />
                 {vehicleThen === "ARCHIVED" && <StatusBadge status="ARCHIVED" />}
                 {newOwner && <StatusBadge status="TRANSFERRED" tone="gray" label={`Transferred to ${newOwner}`} />}

@@ -30,7 +30,8 @@ import { assignmentIndex, assignmentOn, correctedPeriods, handedOverBy, inferAss
 import { endOfMonthISO, formatDate, formatINR, formatNumber, monthKey, round2, todayISO, formatLitres } from "@/lib/format"
 import { appendAuditEvent, appendAuditReviews, readAuditEvents, readAuditReviews, readCollection, readTargeted, readSettings, runInTransaction, writeCollection, writeSettings } from "@/lib/storage/local-store"
 import type { BusinessData } from "@/lib/backup/business-export"
-import type { MaintenanceAttachment, MaintenanceInvoice, MaintenanceMaster, MaintenanceMasterKind } from "@/lib/types"
+import type { MaintenanceAttachment, MaintenanceInvoice, MaintenanceMaster, MaintenanceMasterKind, MileageAlert } from "@/lib/types"
+import { checkFill, isUnresolvedAlert } from "@/domain/mileage-alerts"
 import type { AdBlueEntry, AdBluePayment, AdBluePurchase, AdBlueVendor, AuditEvent, Broker, BrokerAllocation, CompanyCode, CompanyScope, Expense, ExpenseImportBatch, ExpenseImportItem, ExpenseMonthLock, ExpenseSection, Customer, DieselEntry, Driver, FuelStation, IndustrialSupply, Invoice, NewEntity, TyreInvoice, TyreInvoiceItem, TyreMaster, TyreMasterKind, TyrePayment, TyreTaxType, Payment, PaymentMode, Settings, Tanker, TankerAdjustment, TankerDispense, TankerLoad, TankerTransfer, Trip, Vehicle, VehicleAssignment } from "@/lib/types"
 import { EXPENSE_COLLECTIONS, ensureSeeded, expenseRestorePlan, exportBackup, loadDemoData, loadEmptyWorkspace, parseBackup, restoreBackup, type BackupFile } from "./bootstrap"
 import { createLocalRepository, latency, newId, NotFoundError } from "./repository"
@@ -96,6 +97,7 @@ const tyreInvoices = createLocalRepository("tyre_invoices", "tyr") // /api/tyre-
 const tyrePayments = createLocalRepository("tyre_payments", "tpy") // /api/tyre-payments
 const maintenanceMasters = createLocalRepository("maintenance_masters", "mms") // Maintenance → Lists (suppliers, items)
 const maintenanceInvoices = createLocalRepository("maintenance_invoices", "mnt") // Maintenance bills (items and file records inside)
+const mileageAlerts = createLocalRepository("mileage_alerts", "dma") // Diesel → mileage anomaly flags (open, reviewed, cleared)
 const expenses = createLocalRepository("expenses", "exp") // Expense module (Phase 1: browser backend only)
 const brokers = createLocalRepository("brokers", "brk") // Broker Charges → broker list (Phase 1: browser backend only)
 const expenseMonthLocks = createLocalRepository("expense_month_locks", "eml") // Expense → locked section-months
@@ -846,6 +848,52 @@ async function setTyreMasterStatus(id: string, status: TyreMaster["status"]) {
   })
 }
 
+/* ------------------------------------------------------------------ Diesel → mileage anomaly alerts (owner, 4 Dec 2026) */
+
+/**
+ * After a fill of `vehicleId` is created, edited or deleted, in the same transaction: the saved fill (`savedId`) is
+ * checked against its vehicle's expected mileage (domain/mileage-alerts.ts) and every OPEN flag of the vehicle is
+ * re-checked (a fill's mileage follows its neighbours' readings). A flag never stops the save.
+ *   anomalous, no open flag     → a new OPEN flag (the saved fill only — history that nobody re-saved is never flagged;
+ *                                 a REVIEWED flag with the same figures stays reviewed)
+ *   anomalous, open flag        → its figures follow the fill (still open)
+ *   not anomalous / fill gone   → the open flag is CLEARED (kept as history)
+ * Returns a note for the fill's audit event, or undefined.
+ */
+async function syncMileageAlerts(vehicleId: string, savedId: string | null): Promise<string | undefined> {
+  const vehicle = readCollection("vehicles").find((v) => v.id === vehicleId)
+  if (!vehicle) return undefined
+  const fills = readCollection("diesel_entries").filter((e) => e.vehicleId === vehicleId)
+  const prev = previousOdometers(fills, [vehicle])
+  const all = readCollection("mileage_alerts")
+  // The saved fill and every fill of the vehicle with an unresolved flag (unread or read): a neighbour's reading may move.
+  const ids = new Set([...(savedId ? [savedId] : []), ...all.filter((a) => a.vehicleId === vehicleId && isUnresolvedAlert(a)).map((a) => a.entryId)])
+  const now = new Date().toISOString()
+  const key = (a: Pick<MileageAlert, "recordedKmpl" | "expectedKmpl" | "basis" | "date" | "customerId">) => JSON.stringify([a.recordedKmpl, a.expectedKmpl, a.basis, a.date, a.customerId])
+  let note: string | undefined
+  for (const id of ids) {
+    const e = fills.find((x) => x.id === id)
+    const cur = all.find((a) => a.entryId === id && isUnresolvedAlert(a)) // at most one per fill
+    const c = e ? checkFill(vehicle, fills, prev, id) : null
+    if (!e || !c?.anomalous) {
+      if (cur) await mileageAlerts.update(cur.id, { status: "CLEARED", resolvedAt: now }) // resolved: unread or read, the indicator goes
+      continue
+    }
+    const figures = { recordedKmpl: c.recordedKmpl, expectedKmpl: c.expectedKmpl, basis: c.basis, date: e.date, customerId: e.customerId }
+    if (cur && key(cur) === key(figures)) {
+      if (cur.status === "REVIEWED") continue // read, and the same reading: stays read (a dot)
+    } else if (cur?.status === "OPEN") {
+      await mileageAlerts.update(cur.id, figures) // unread: its figures follow the fill
+    } else if (cur || id === savedId) {
+      // A read flag whose reading changed is a new anomaly to read: the old one is resolved, a new unread one opens.
+      if (cur) await mileageAlerts.update(cur.id, { status: "CLEARED", resolvedAt: now })
+      await mileageAlerts.create({ entryId: id, vehicleId, ...figures, status: "OPEN", reviewedAt: null, reviewedBy: null, resolvedAt: null })
+    } else continue
+    if (id === savedId) note = `Mileage ${c.recordedKmpl} km/L is ${Math.abs(c.deviation)} km/L ${c.deviation > 0 ? "above" : "below"} the expected ${c.expectedKmpl} km/L — flagged for review`
+  }
+  return note
+}
+
 /* ------------------------------------------------------------------ Vehicle Service → Maintenance (owner, 2 / 4 Dec 2026) */
 
 /**
@@ -1370,6 +1418,7 @@ const meta = {
   tyreMaster: (m: TyreMaster) => ({ module: "Tyre", recordType: TYRE_MASTER_LABEL[m.kind].one, recordId: m.id, label: m.name, recordDate: null }),
   maintenanceMaster: (m: MaintenanceMaster) => ({ module: "Maintenance", recordType: m.kind === "SUPPLIER" ? "Maintenance supplier" : "Maintenance item", recordId: m.id, label: m.name, recordDate: null }),
   maintenanceInvoice: (x: MaintenanceInvoice) => ({ module: "Maintenance", recordType: "Maintenance invoice", recordId: x.id, label: `${x.supplierName} · invoice ${x.invoiceNo} · ${regNo(x.vehicleId)} · ${formatDate(x.date)} · ${formatINR(maintenanceTotalsOf(x).total)}`, recordDate: x.date }),
+  mileageAlert: (a: MileageAlert) => ({ module: "Diesel", recordType: "Mileage alert", recordId: a.id, label: `${regNo(a.vehicleId)} · ${formatDate(a.date)} · ${a.recordedKmpl} km/L vs expected ${a.expectedKmpl} km/L`, recordDate: a.date }),
   maintenanceAttachment: (x: MaintenanceInvoice, a: MaintenanceAttachment) => ({ module: "Maintenance", recordType: "Maintenance attachment", recordId: a.id, label: `${a.fileName} · invoice ${x.invoiceNo} · ${regNo(x.vehicleId)}`, recordDate: x.date }),
   industrial: (x: IndustrialSupply) => ({ module: "Diesel", recordType: "Industrial supply", recordId: x.id, label: `${customerName(x.customerId)} · ${formatDate(x.date)} · ${L(x.litres)} @ ${formatINR(x.rate)} · ${x.purpose} · from ${(x.allocations ?? []).map((a) => `${tankerName(a.tankerId)} ${L(a.litres)}`).join(" + ")}`, recordDate: x.date }),
   adjustment: (a: TankerAdjustment) => ({ module: "Diesel Tanker", recordType: "Tanker stock adjustment", recordId: a.id, label: `${tankerName(a.tankerId)} · ${formatDate(a.date)} · ${a.litres > 0 ? "+" : "−"}${L(Math.abs(a.litres))}`, recordDate: a.date }),
@@ -2915,6 +2964,7 @@ export const api = {
         const before = dieselView(e)
         await diesel.remove(id)
         await syncVehicleOdometer(e.vehicleId, e.odometerKm, null)
+        await syncMileageAlerts(e.vehicleId, null) // its open flag (and any a neighbour's reading changed) — cleared or updated
         audit({ action: "DELETED", ...meta.diesel(e), before, reason })
       }),
     create: (input: Omit<NewEntity<DieselEntry>, "amount" | "companyCode">) =>
@@ -2942,7 +2992,8 @@ export const api = {
         assertFillOdometer(vehicle.id, null, input.date, input.odometerKm ?? NaN) // a new fill always has a reading
         const entry = await diesel.create({ ...input, companyCode: vehicle.companyCode, amount: round2(input.litres * input.rate) })
         await syncVehicleOdometer(vehicle.id, null, entry.odometerKm)
-        audit({ action: "CREATED", ...meta.diesel(entry), after: dieselView(entry) })
+        const flagged = await syncMileageAlerts(vehicle.id, entry.id) // never refuses the save
+        audit({ action: "CREATED", ...meta.diesel(entry), after: dieselView(entry), note: flagged })
         return entry
       }),
     /** PATCH /api/diesel-entries/:id — amount is always recomputed from litres × rate. */
@@ -2983,7 +3034,8 @@ export const api = {
         const beforeView = dieselView(before)
         const after = await diesel.update(id, { ...input, amount: round2(input.litres * input.rate) })
         await syncVehicleOdometer(before.vehicleId, before.odometerKm, after.odometerKm)
-        audit({ action: "UPDATED", ...meta.diesel(after), before: beforeView, after: dieselView(after), reason })
+        const flagged = await syncMileageAlerts(before.vehicleId, after.id) // re-checked on every edit; never refuses the save
+        audit({ action: "UPDATED", ...meta.diesel(after), before: beforeView, after: dieselView(after), reason, note: flagged })
         return after
       }),
   },
@@ -3604,6 +3656,34 @@ export const api = {
    * Maintenance → Lists: suppliers / workshops and maintenance items. Added from the bill form or Lists (`create`), renamed
    * and archived / restored (`edit`); never deleted. A rename never changes a saved bill (it keeps the name it was saved with).
    */
+  /**
+   * Diesel → mileage alerts (owner, 4 Dec 2026): the flagged fills — open (to review), reviewed and cleared (history).
+   * The roles that add or edit Diesel (Dev, Owner, Employee, EMP 1); never the AdBlue profiles (Diesel read-only).
+   * Marking reviewed is explicit (opening the list changes nothing), audited, and kept.
+   */
+  mileageAlerts: {
+    list: async () => {
+      await latency()
+      if (!can(currentRole(), "diesel", "edit")) throw new PermissionError("Your role can't see Diesel mileage alerts.")
+      return mileageAlerts.list()
+    },
+    markReviewed: (ids: string[]) =>
+      tx(async () => {
+        assertCan("diesel", "edit")
+        const at = new Date().toISOString()
+        let n = 0
+        for (const id of new Set(Array.isArray(ids) ? ids : [])) {
+          const before = readCollection("mileage_alerts").find((a) => a.id === id)
+          if (!before || before.status !== "OPEN") continue // already read or cleared: nothing to do, nothing recorded
+          // Read, not resolved: it stays unresolved (a red dot) until its fill is edited back within ±1.5 km/L or deleted.
+          const after = await mileageAlerts.update(id, { status: "REVIEWED", reviewedAt: at, reviewedBy: actorLabel(currentActor()) })
+          audit({ action: "UPDATED", ...meta.mileageAlert(after), before, after, note: "Mileage alert marked as read" })
+          n++
+        }
+        return n
+      }),
+  },
+
   maintenanceMasters: {
     list: async () => {
       await latency()
@@ -4328,7 +4408,7 @@ export const api = {
      */
     async businessData(): Promise<BusinessData> {
       if (!canExportBusinessCsv(currentRole())) throw new PermissionError("Only the Owner or Dev can export the business data (CSV).")
-      const [settings, customers, vehicles, drivers, assignments, trips, diesel, fuelStations, tankers, tankerLoads, tankerDispenses, tankerTransfers, tankerAdjustments, industrialSupplies, adblue, adbluePurchases, adblueVendors, adbluePayments, tyreMasters, tyreInvoices, tyrePayments, maintenanceMasters, maintenanceInvoices, expenses, brokers, brokerAllocations, expenseMonthLocks, invoices, payments, monthLocks] =
+      const [settings, customers, vehicles, drivers, assignments, trips, diesel, fuelStations, tankers, tankerLoads, tankerDispenses, tankerTransfers, tankerAdjustments, industrialSupplies, adblue, adbluePurchases, adblueVendors, adbluePayments, tyreMasters, tyreInvoices, tyrePayments, maintenanceMasters, maintenanceInvoices, mileageAlerts, expenses, brokers, brokerAllocations, expenseMonthLocks, invoices, payments, monthLocks] =
         await Promise.all([
           api.settings.get(),
           api.customers.list(),
@@ -4353,6 +4433,7 @@ export const api = {
           api.tyrePayments.list(),
           api.maintenanceMasters.list(),
           api.maintenance.list(),
+          api.mileageAlerts.list(),
           api.expenses.list(),
           api.brokers.list(),
           api.brokerAllocations.list(),
@@ -4361,7 +4442,7 @@ export const api = {
           api.payments.list(),
           api.monthLocks.list(),
         ])
-      return { settings, customers, vehicles, drivers, assignments, trips, diesel, fuelStations, tankers, tankerLoads, tankerDispenses, tankerTransfers, tankerAdjustments, industrialSupplies, adblue, adbluePurchases, adblueVendors, adbluePayments, tyreMasters, tyreInvoices, tyrePayments, maintenanceMasters, maintenanceInvoices, expenses, brokers, brokerAllocations, expenseMonthLocks, invoices, payments, monthLocks }
+      return { settings, customers, vehicles, drivers, assignments, trips, diesel, fuelStations, tankers, tankerLoads, tankerDispenses, tankerTransfers, tankerAdjustments, industrialSupplies, adblue, adbluePurchases, adblueVendors, adbluePayments, tyreMasters, tyreInvoices, tyrePayments, maintenanceMasters, maintenanceInvoices, mileageAlerts, expenses, brokers, brokerAllocations, expenseMonthLocks, invoices, payments, monthLocks }
     },
     async exportBackup(): Promise<BackupFile> {
       await latency()

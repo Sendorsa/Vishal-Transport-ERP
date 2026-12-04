@@ -19,7 +19,7 @@ import type {
   ExpenseCategory, FuelStation, IndustrialSupply, Invoice, MonthLock, Payment, ResolvedDocumentAlert, Settings, StatusPeriod, Tanker, TankerAdjustment, TankerLoad,
   TankerTransfer, Trip, Vehicle, VehicleAssignment, VehicleType,
 } from "@/lib/types"
-import type { MaintenanceAttachment, MaintenanceInvoice, MaintenanceLine, MaintenanceMaster } from "@/lib/types"
+import type { MaintenanceAttachment, MaintenanceInvoice, MaintenanceLine, MaintenanceMaster, MileageAlert } from "@/lib/types"
 import { attachmentExt, invoiceTotals as maintenanceTotals } from "@/domain/maintenance"
 import type { RequestIdentity } from "@/lib/request-scope"
 import { ConflictError } from "@/lib/versions"
@@ -464,6 +464,25 @@ const tyreInvoices: Spec<TyreInvoice> = {
   },
 }
 
+/* ------------------------------------------------------------------ Diesel → mileage alerts (owner, 4 Dec 2026) */
+
+/**
+ * Until migration 20261205000000 is applied the table doesn't exist: no alerts are read and none are written, so saving
+ * a Diesel entry never fails because of it (the flags start once the migration is in).
+ */
+const mileageAlertsApplied = async (sql: Sql) => (await sql<{ t: string | null }>(`select to_regclass('fuel.diesel_mileage_alerts')::text as t`))[0].t !== null
+/** Flags: figures and status from the app; reviewed_at / reviewed_by / reviewed_by_name / resolved_at set by the database (the verified session). */
+const mileageAlerts: Spec<MileageAlert> = {
+  table: "fuel.diesel_mileage_alerts",
+  load: async (sql) =>
+    (!(await mileageAlertsApplied(sql)) ? [] : await rows(sql, "fuel.diesel_mileage_alerts")).map((j) => ({
+      ...base(j), entryId: str(j.entry_id), vehicleId: str(j.vehicle_id), customerId: (j.customer_id as string) ?? null, date: j.date as string,
+      recordedKmpl: num(j.recorded_kmpl), expectedKmpl: num(j.expected_kmpl), basis: j.basis as MileageAlert["basis"], status: j.status as MileageAlert["status"],
+      reviewedAt: (j.reviewed_at as string) ?? null, reviewedBy: (j.reviewed_by_name as string) ?? null, resolvedAt: (j.resolved_at as string) ?? null,
+    })),
+  cols: (a) => ({ id: a.id, entry_id: a.entryId, vehicle_id: a.vehicleId, customer_id: a.customerId, date: a.date, recorded_kmpl: a.recordedKmpl, expected_kmpl: a.expectedKmpl, basis: a.basis, status: a.status }),
+}
+
 /* ------------------------------------------------------------------ Vehicle Service → Maintenance (owner, 2 / 4 Dec 2026) */
 
 /**
@@ -823,7 +842,7 @@ const tankerDispenses: Spec<{ id: string; updatedAt: string; createdAt: string }
 export const SPECS: Record<CollectionKey, Spec<never>> = {
   customers, drivers, vehicles, vehicle_assignments: assignments, month_locks: monthLocks, fuel_stations: fuelStations, tankers,
   diesel_entries: diesel, tanker_loads: tankerLoads, tanker_transfers: tankerTransfers, tanker_adjustments: tankerAdjustments,
-  industrial_supplies: industrialSupplies, tyre_masters: tyreMasters, tyre_invoices: tyreInvoices, tyre_payments: tyrePayments, maintenance_masters: maintenanceMasters, maintenance_invoices: maintenanceInvoices, expenses: expenseEntries, brokers: expenseBrokers, broker_allocations: brokerAllocations, expense_month_locks: expenseMonthLocks, expense_import_batches: expenseImportBatches, adblue_vendors: adblueVendors, adblue_purchases: adbluePurchases, adblue_payments: adbluePayments, adblue_entries: adblueEntries, tanker_dispenses: tankerDispenses, invoices, trips, payments,
+  industrial_supplies: industrialSupplies, tyre_masters: tyreMasters, tyre_invoices: tyreInvoices, tyre_payments: tyrePayments, maintenance_masters: maintenanceMasters, maintenance_invoices: maintenanceInvoices, mileage_alerts: mileageAlerts, expenses: expenseEntries, brokers: expenseBrokers, broker_allocations: brokerAllocations, expense_month_locks: expenseMonthLocks, expense_import_batches: expenseImportBatches, adblue_vendors: adblueVendors, adblue_purchases: adbluePurchases, adblue_payments: adbluePayments, adblue_entries: adblueEntries, tanker_dispenses: tankerDispenses, invoices, trips, payments,
 } as unknown as Record<CollectionKey, Spec<never>>
 export const WRITE_ORDER: CollectionKey[] = ["customers", "drivers", "vehicles", "vehicle_assignments", "month_locks", "fuel_stations", "tankers", "diesel_entries", "tanker_loads", "tanker_transfers", "tanker_adjustments", "industrial_supplies", "adblue_vendors", "adblue_purchases", "adblue_entries", "adblue_payments", "tyre_masters", "tyre_invoices", "tyre_payments", "invoices", "trips", "payments", "tanker_dispenses",
   // Expense (Phase 2B) — appended, so no existing module's order changes; FK order: batch → broker → entry → lock.
@@ -831,7 +850,9 @@ export const WRITE_ORDER: CollectionKey[] = ["customers", "drivers", "vehicles",
   // Broker allocations (2 Dec 2026): after the entries they link (inserted after them, deleted before them).
   "broker_allocations",
   // Maintenance (4 Dec 2026): the lists before the bills that name them.
-  "maintenance_masters", "maintenance_invoices"]
+  "maintenance_masters", "maintenance_invoices",
+  // Diesel mileage alerts (4 Dec 2026): after the vehicles and customers they name.
+  "mileage_alerts"]
 
 /** Applies one collection's changes: deletes (by the caller, in reverse FK order) are separate from upserts. */
 export async function applyUpserts(sql: Sql, key: CollectionKey, before: { id: string; updatedAt: string }[], after: { id: string; updatedAt: string }[], ctx: WriteCtx) {
@@ -839,6 +860,7 @@ export async function applyUpserts(sql: Sql, key: CollectionKey, before: { id: s
   const old = new Map(before.map((r) => [r.id, r]))
   const changed = after.filter((r) => !old.has(r.id) || JSON.stringify(old.get(r.id)) !== JSON.stringify(r))
   if (!changed.length) return
+  if (key === "mileage_alerts" && !(await mileageAlertsApplied(sql))) return // not migrated yet: a Diesel save goes on without its flag
   if (!spec.table || !spec.cols) throw new Error("External tanker dispenses aren't recorded in the shared database (none since 31 Oct 2026).")
   // Updates first, then inserts: an assignment / status period closes before the next one opens.
   for (const r of changed.filter((x) => old.has(x.id))) {
@@ -878,6 +900,7 @@ export async function applyDeletes(sql: Sql, key: CollectionKey, before: { id: s
     if (!spec.table) continue
     if (key === "customers" || key === "vehicles" || key === "drivers" || key === "fuel_stations" || key === "tankers" || key === "adblue_vendors" || key === "tyre_masters" || key === "maintenance_masters" || key === "invoices")
       throw new Error("Master records and invoices are never deleted — archive or cancel them.")
+    if (key === "mileage_alerts") throw new Error("Mileage alerts are never deleted — they are marked as read or cleared.")
     if (key === "brokers" || key === "expense_month_locks" || key === "expense_import_batches")
       throw new Error("Brokers, locked Expense months and import batches are never deleted.")
     await deleteRow(sql, spec.table, r.id, r.updatedAt)

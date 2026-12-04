@@ -47,6 +47,7 @@ const STORAGE_NAME: Record<CollectionKey, string> = {
   tyre_payments: "tyrePayments",
   maintenance_masters: "maintenanceMasters",
   maintenance_invoices: "maintenanceInvoices",
+  mileage_alerts: "mileageAlerts",
   expenses: "expenses",
   brokers: "brokers",
   expense_month_locks: "expenseMonthLocks",
@@ -88,6 +89,7 @@ export const COLLECTION_KEYS: CollectionKey[] = [
   "payments",
   "maintenance_masters",
   "maintenance_invoices",
+  "mileage_alerts",
 ]
 
 export interface StorageMeta {

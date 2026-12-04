@@ -593,6 +593,32 @@ export interface DieselEntry extends BaseEntity {
   prevOdometerKm?: number | null
 }
 
+/**
+ * Diesel → a mileage anomaly flag (owner, 4 Dec 2026; fuel.diesel_mileage_alerts): a saved fill whose recorded mileage
+ * is 1.5 km/L or more above or below its vehicle's expected mileage (domain/mileage-alerts.ts). OPEN until someone marks
+ * it reviewed (REVIEWED) — opening it changes nothing — or an edit brings the fill back within ±1.5 km/L or the fill is
+ * deleted (CLEARED). Rows are never deleted: reviewed and cleared ones are the history; a fill flagged again after an
+ * edit gets a new OPEN row.
+ */
+export interface MileageAlert extends BaseEntity {
+  entryId: string
+  vehicleId: string
+  /** The customer the fill is reported under (its vehicle's customer on its date); null = unallocated. */
+  customerId: string | null
+  /** The fill's date. */
+  date: string
+  recordedKmpl: number
+  expectedKmpl: number
+  /** RATED = the vehicle's rated mileage; HISTORY = the median of its earlier valid fills (no rated mileage set). */
+  basis: "RATED" | "HISTORY"
+  /** OPEN = unread; REVIEWED = marked as read, still unresolved; CLEARED = resolved (fill edited back within ±1.5 km/L, or deleted). */
+  status: "OPEN" | "REVIEWED" | "CLEARED"
+  /** When and by whom it was marked as read (kept when it is later cleared). */
+  reviewedAt: string | null
+  reviewedBy: string | null
+  resolvedAt: string | null
+}
+
 /* ----------------------------------------------------------------------------- Invoices */
 
 export type InvoiceDocStatus = "DRAFT" | "ISSUED" | "CANCELLED"
@@ -1061,6 +1087,7 @@ export interface CollectionMap {
   tyre_payments: TyrePayment
   maintenance_masters: MaintenanceMaster
   maintenance_invoices: MaintenanceInvoice
+  mileage_alerts: MileageAlert
   expenses: Expense
   brokers: Broker
   expense_month_locks: ExpenseMonthLock

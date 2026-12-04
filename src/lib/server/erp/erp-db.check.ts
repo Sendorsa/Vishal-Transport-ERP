@@ -1450,6 +1450,54 @@ async function main() {
       await assert.rejects(commitAs(EMP, `select * from private.maintenance_purge_claim(1)`), /can't remove maintenance files/, "the Employee never removes files")
     }
 
+    /* -------------------------------------------------------------- 12l. Diesel mileage alerts on the shared database (owner, 4 Dec 2026) */
+    // The real API → engine → fuel.diesel_mileage_alerts (migration 20261205000000): the Employee saves an anomalous fill
+    // (saved, flagged), marks it as read (who / when set by the database; read is NOT resolved, and a read row is only
+    // ever resolved), an edit back within ±1.5 km/L resolves a flag, unread or read (kept, who read it too); a fresh
+    // read (a refresh) sees the same; the AdBlue profiles see nothing.
+    {
+      type MA = import("@/lib/types").MileageAlert
+      const vM = await veh("TN70MA0001", alpha.id) // rated 4.3 km/L
+      const mfill = (odometerKm: number, litres: number) => ({ date: today, vehicleId: vM.id, customerId: alpha.id, vendorId: station.id, litres, rate: 95, odometerKm, billNo: "", paymentMode: "CREDIT" as const })
+      await call(EMP, "diesel.create", mfill(1000, 50))
+      const ok = await call<DieselEntry>(EMP, "diesel.create", mfill(1430, 100)) // 4.3
+      const high = await call<DieselEntry>(EMP, "diesel.create", mfill(2010, 100)) // 5.8 = +1.5
+      const rows = async () => (await db.query<{ entry_id: string; status: string; recorded: number; expected: number; reviewed_by: string | null; reviewed_by_name: string | null; reviewed: boolean; resolved: boolean }>(
+        `select entry_id, status, recorded_kmpl::float8 recorded, expected_kmpl::float8 expected, reviewed_by::text reviewed_by, reviewed_by_name, reviewed_at is not null reviewed, resolved_at is not null resolved from fuel.diesel_mileage_alerts where vehicle_id = '${vM.id}' order by created_at`)).rows
+      assert.deepEqual((await rows()).map((r) => [r.entry_id, r.status, r.recorded, r.expected]), [[high.id, "OPEN", 5.8, 4.3]], "the Employee's anomalous fill is saved and flagged in the database; the normal one isn't")
+      assert.ok(ok.id, "…both saved")
+      for (const id of [TATA, ADB]) {
+        await assert.rejects(call(id, "mileageAlerts.list"), /refused by the method list/, `${id.role}: no alerts (method list)`)
+        assert.equal((await rowsAs<{ n: number }>(id, `select count(*)::int n from fuel.diesel_mileage_alerts`))[0].n, 0, `${id.role}: RLS shows no alert`)
+      }
+      const listed = await call<MA[]>(OWNER, "mileageAlerts.list")
+      const alert = listed.find((a) => a.entryId === high.id)!
+      assert.equal(alert.status, "OPEN", "a fresh read (a page refresh) sees the open alert")
+      assert.equal((await call<MA[]>(OWNER, "mileageAlerts.list")).filter((a) => a.status === "OPEN" && a.vehicleId === vM.id).length, 1, "reading it again clears nothing")
+      assert.equal(await call<number>(EMP, "mileageAlerts.markReviewed", [alert.id]), 1)
+      // The reader's name from their account (full name, else its email — the same source as the session's audit name).
+      const readBy = (await db.query<{ n: string }>(`select coalesce(nullif(btrim(full_name), ''), email) n from public.profiles where id = '${P.EMP}'`)).rows[0].n
+      assert.deepEqual((await rows()).map((r) => [r.status, r.reviewed_by, r.reviewed, r.resolved, r.reviewed_by_name]), [["REVIEWED", P.EMP, true, false, readBy]], "marked as read: who (the verified session's account) and when, set by the database — not resolved")
+      assert.ok((await db.query(`select 1 from audit.events where record_id = '${alert.id}' and note = 'Mileage alert marked as read' and actor_user_id = '${P.EMP}'`)).rows.length, "…and audited as the Employee")
+      const afterRefresh = (await call<MA[]>(DEV, "mileageAlerts.list")).find((a) => a.id === alert.id)!
+      assert.deepEqual([afterRefresh.status, afterRefresh.reviewedBy, !!afterRefresh.reviewedAt], ["REVIEWED", readBy, true], "…and so after a refresh (another account)")
+      await assert.rejects(db.exec(`update fuel.diesel_mileage_alerts set status = 'OPEN' where id = '${alert.id}'`), /only ever resolved/, "a read alert never goes back to unread, not even from the SQL Editor")
+      await db.exec("rollback").catch(() => undefined)
+      await assert.rejects(db.exec(`update fuel.diesel_mileage_alerts set status = 'CLEARED', recorded_kmpl = 9 where id = '${alert.id}'`), /only ever resolved/, "…nor changes its reading")
+      await db.exec("rollback").catch(() => undefined)
+      await assert.rejects(db.exec(`delete from fuel.diesel_mileage_alerts where id = '${alert.id}'`), /never deleted/, "…and is never deleted")
+      await db.exec("rollback").catch(() => undefined)
+      // Flagged, then edited back within ±1.5 km/L: CLEARED (resolved_at), kept.
+      const low = await call<DieselEntry>(EMP, "diesel.create", mfill(2440, 50)) // 8.6
+      await call(EMP, "diesel.update", low.id, { date: today, vendorId: station.id, litres: 100, rate: 95, odometerKm: 2440, billNo: "", paymentMode: "CREDIT", tankerId: undefined }, "Litres corrected") // 4.3
+      assert.deepEqual((await rows()).filter((r) => r.entry_id === low.id).map((r) => [r.status, r.resolved, r.reviewed]), [["CLEARED", true, false]], "an edit back within ±1.5 km/L clears an unread flag; the row stays")
+      // The read flag: its fill corrected (580 km / 135 L = 4.30) → resolved, who read it kept.
+      await call(EMP, "diesel.update", high.id, { date: today, vendorId: station.id, litres: 135, rate: 95, odometerKm: 2010, billNo: "", paymentMode: "CREDIT", tankerId: undefined }, "Litres corrected")
+      assert.deepEqual((await rows()).filter((r) => r.entry_id === high.id).map((r) => [r.status, r.resolved, r.reviewed, r.reviewed_by, r.reviewed_by_name]), [["CLEARED", true, true, P.EMP, readBy]], "a read flag is resolved by correcting its fill; who and when it was read kept")
+      await assert.rejects(db.exec(`update fuel.diesel_mileage_alerts set status = 'OPEN' where entry_id = '${high.id}'`), /cleared mileage alert never changes/, "a cleared alert never changes")
+      await db.exec("rollback").catch(() => undefined)
+    }
+
     /* -------------------------------------------------------------- 12g. AdBlue supplier payments (owner, 18 Nov 2026) */
     {
       type AP = import("@/lib/types").AdBluePayment

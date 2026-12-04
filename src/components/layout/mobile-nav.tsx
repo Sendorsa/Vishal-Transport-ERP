@@ -6,6 +6,7 @@ import { Menu } from "lucide-react"
 import { useSidebar } from "@/components/ui/sidebar"
 import { useRole } from "@/lib/app-state"
 import { cn } from "@/lib/utils"
+import { alertBadgeLabel, useMileageAlertBadge } from "@/features/diesel/mileage-alerts"
 import { isActive, mobileTabs } from "./nav"
 
 /**
@@ -20,6 +21,7 @@ export function MobileNav() {
   const { setOpenMobile } = useSidebar()
   const tabs = mobileTabs(role)
   const inDrawer = !tabs.some((i) => isActive(pathname, i.href))
+  const dieselAlerts = useMileageAlertBadge() // the sidebar's Diesel indicator (unread count / read dot), on the Diesel tab
 
   const tab = (active: boolean) =>
     cn(
@@ -36,8 +38,14 @@ export function MobileNav() {
           return (
             <li key={item.href}>
               <Link href={item.href} aria-current={active ? "page" : undefined} className={tab(active)}>
-                <span className={icon(active)}>
+                <span className={cn(icon(active), "relative")}>
                   <item.icon className="size-5" />
+                  {item.href === "/diesel" && dieselAlerts.show === "COUNT" && (
+                    <span className="absolute -top-1 right-1 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-red-600 px-1 text-[10px] font-medium text-white tabular-nums" aria-label={alertBadgeLabel(dieselAlerts)}>
+                      {dieselAlerts.unread}
+                    </span>
+                  )}
+                  {item.href === "/diesel" && dieselAlerts.show === "DOT" && <span className="absolute top-0 right-2 size-2.5 rounded-full bg-red-600" aria-label={alertBadgeLabel(dieselAlerts)} />}
                 </span>
                 <span className="max-w-full truncate">{item.short ?? item.title}</span>
               </Link>

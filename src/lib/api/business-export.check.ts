@@ -276,6 +276,7 @@ async function main() {
     ["vehicle-service/maintenance-bills.csv", data.maintenanceInvoices.length],
     ["vehicle-service/maintenance-bill-items.csv", sumOf(data.maintenanceInvoices, (x) => x.items.length)],
     ["vehicle-service/maintenance-lists.csv", data.maintenanceMasters.length],
+    ["fuel/diesel-mileage-alerts.csv", data.mileageAlerts.length],
   ]
   for (const [file, n] of COUNTS) {
     assert.equal(rows(file).length, n, `${file}: one row per record`)

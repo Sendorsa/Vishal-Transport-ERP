@@ -1,5 +1,6 @@
 "use client"
 
+import { MileageAlertsBadge } from "./mileage-alerts"
 import { useDeferredValue, useMemo, useRef, useState } from "react"
 import Link from "next/link"
 import { Archive, ArchiveRestore, ArrowRightLeft, Bus, CalendarClock, Droplets, Factory, Fuel, Gauge, ImagePlus, IndianRupee, Info, MoreVertical, Pencil, Plus, Route, Sigma, Zap } from "lucide-react"
@@ -359,6 +360,7 @@ export function CompanyDiesel({ slug }: { slug: string }) {
                         <div>
                           <div className="flex items-center gap-1.5">
                             <span className="text-base font-semibold">{v.vehicle.regNo}</span>
+                            <MileageAlertsBadge scope={{ vehicleId: v.vehicle.id }} />
                             <FuelBadge fuel={v.vehicle.fuelType} className="h-4.5 px-1.5 text-[10px]" />
                             {tankerOfVehicle(v.vehicle.id) && <StatusBadge status="TANKER" tone="gray" label={`Tanker · ${tankerOfVehicle(v.vehicle.id)!.name}`} className="h-4.5 px-1.5 text-[10px]" />}
                             {v.vehicle.ownership === "ATTACHED" && <StatusBadge status="ATTACHED" className="h-4.5 px-1.5 text-[10px]" />}

@@ -50,6 +50,7 @@ export const queryKeys = {
   tyre_payments: ["tyre_payments"] as const,
   maintenance_masters: ["maintenance_masters"] as const,
   maintenance_invoices: ["maintenance_invoices"] as const,
+  mileage_alerts: ["mileage_alerts"] as const,
   expenses: ["expenses"] as const,
   brokers: ["brokers"] as const,
   expense_month_locks: ["expense_month_locks"] as const,
@@ -69,7 +70,7 @@ export const queryKeys = {
  * Unknown modules refresh nothing but the audit log.
  */
 const MODULE_KEYS: Record<string, (keyof typeof queryKeys)[]> = {
-  Diesel: ["diesel_entries", "vehicles", "industrial_supplies"],
+  Diesel: ["diesel_entries", "vehicles", "industrial_supplies", "mileage_alerts"],
   AdBlue: ["adblue_entries", "adblue_purchases", "adblue_vendors", "adblue_payments"],
   "Diesel Tanker": ["tankers", "tanker_loads", "tanker_transfers", "tanker_adjustments", "tanker_dispenses", "diesel_entries"],
   "Fuel Stations": ["fuel_stations", "payments"],
@@ -205,6 +206,20 @@ export function useVehicleDeletionsToReview(vehicleId: string, enabled: boolean)
 export const useEditedIds = () => useQuery({ queryKey: [...queryKeys.audit, "edited"], queryFn: () => api.audit.editedIds(), select: (ids) => new Set(ids) })
 /** Unreviewed deletion events — the Owner's Audit Log badge. Only fetched for the Owner (the API refuses others). */
 export const useUnreviewedDeletions = (enabled: boolean) => useQuery({ queryKey: [...queryKeys.audit, "unreviewed"], queryFn: () => api.audit.unreviewedDeletions(), enabled })
+
+/**
+ * Diesel → mileage alerts (owner, 4 Dec 2026): every flag, open and history — for the roles that add or edit Diesel only
+ * (the API refuses the others, so no other role loads them). The badges: unread count, else a dot for read (alertBadge).
+ */
+export function useMileageAlerts() {
+  const can = useCan()
+  return useQuery({ queryKey: queryKeys.mileage_alerts, queryFn: () => api.mileageAlerts.list(), enabled: can("diesel", "edit") })
+}
+/** "Mark as read" — explicit; out of every count, a dot while unresolved. Returns how many were marked. */
+export function useReviewMileageAlerts() {
+  const invalidate = useInvalidate()
+  return useMutation({ mutationFn: (ids: string[]) => api.mileageAlerts.markReviewed(ids), onSuccess: () => invalidate("mileage_alerts"), onError })
+}
 
 /** Owner: mark deletion events reviewed (never changes or hides the events). */
 export function useMarkReviewed() {
@@ -439,7 +454,7 @@ export function useUpdateDiesel() {
   const invalidate = useInvalidate()
   return useMutation({
     mutationFn: ({ id, data, reason, version }: { id: string; data: Parameters<typeof api.diesel.update>[1]; reason?: string; version?: string }) => v(id, version, () => api.diesel.update(id, data, reason)),
-    onSuccess: () => invalidate("diesel_entries", "vehicles"), // a corrected reading can change the vehicle's last known km
+    onSuccess: () => invalidate("diesel_entries", "vehicles", "mileage_alerts"), // a corrected reading can change the vehicle's last known km; a save re-checks its mileage
     onError,
   })
 }
@@ -448,7 +463,7 @@ export function useCreateDiesel() {
   const invalidate = useInvalidate()
   return useMutation({
     mutationFn: api.diesel.create,
-    onSuccess: () => invalidate("diesel_entries", "vehicles"),
+    onSuccess: () => invalidate("diesel_entries", "vehicles", "mileage_alerts"),
     onError,
   })
 }
@@ -456,7 +471,7 @@ export function useCreateDiesel() {
 export function useDeleteDiesel() {
   const invalidate = useInvalidate()
   // Tanker fills return litres to the tanker; vehicles' "last known km" is unaffected.
-  return useMutation({ mutationFn: ({ id, reason, version }: { id: string; reason: string; version?: string }) => v(id, version, () => api.diesel.remove(id, reason)), onSuccess: () => invalidate("diesel_entries", "vehicles"), onError })
+  return useMutation({ mutationFn: ({ id, reason, version }: { id: string; reason: string; version?: string }) => v(id, version, () => api.diesel.remove(id, reason)), onSuccess: () => invalidate("diesel_entries", "vehicles", "mileage_alerts"), onError })
 }
 
 export function useCreateInvoice() {
