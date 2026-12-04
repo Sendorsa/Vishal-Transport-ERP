@@ -35,6 +35,9 @@ const SETTINGS = "vt:settings"
 const EVENTS = "vt:auditEvents"
 const REVIEWS = "vt:auditReviews"
 
+/** A read-only transaction as the verified user (role authenticated + claims, RLS on) — for the Dev backup route. */
+export const beginAsUser = (sql: Sql, identity: RequestIdentity) => begin(sql, identity, false)
+
 async function begin(sql: Sql, identity: RequestIdentity, write: boolean) {
   // One round trip: set_config('role', …, true) is SET LOCAL ROLE — RLS applies to everything after it.
   await sql(`select set_config('role', 'authenticated', true), set_config('request.jwt.claim.sub', $1, true), set_config('request.jwt.claims', $2, true), set_config('timezone', 'UTC', true), set_config('statement_timeout', '20s', true)`, [

@@ -16,6 +16,7 @@ import { PageHeader } from "@/components/shared/page-header"
 import { SimpleSelect } from "@/components/shared/simple-select"
 import { StatusBadge } from "@/components/shared/status-badge"
 import { ExpenseImportPanel } from "./expense-import"
+import { assembleSystemBackup, backupFileName } from "@/lib/backup/assemble-system-backup"
 import { fetchBackup, fetchLocalExpenseCounts, fetchRestorePlan, useAdminAction, useRestoreBackup, useSettings, useSetupTankerMasters, useUpdateSettings } from "@/lib/api/hooks"
 import { isSharedBackend } from "@/lib/api/client"
 import { can as roleCan, hasOwnerAuthority } from "@/lib/permissions"
@@ -426,6 +427,46 @@ async function downloadBackup(prefix = "vishal-erp-backup") {
 }
 
 /**
+ * Complete database backup (Dev, owner 3 Dec 2026): every application table, every column, every row, as one JSON file
+ * (`vishal-erp-system-backup`, the format of supabase/scripts/02-backup-business-data.sql). Built page by page from
+ * GET /api/erp/backup — Dev only on the server — and downloaded only when every table's count, the manifest re-check and
+ * the JSON check pass; otherwise it says why and saves nothing. Restore: scripts/restore-system-backup.ts (a local
+ * database only). Not in it: Supabase Auth (tokens) and Storage file contents (listed only).
+ */
+function CompleteBackupButton() {
+  const [busy, setBusy] = useState<string | null>(null)
+  const run = async () => {
+    setBusy("Starting…")
+    try {
+      const fetchPart = async (params: Record<string, string>) => {
+        const res = await fetch(`/api/erp/backup?${new URLSearchParams(params)}`, { cache: "no-store" })
+        const body = (await res.json().catch(() => null)) as { error?: { message?: string } } | null
+        if (!res.ok || !body) throw new Error(body?.error?.message ?? `The backup request failed (${res.status}).`)
+        return body
+      }
+      const backup = await assembleSystemBackup(fetchPart, (done, total, table) => setBusy(table ? `${done + 1} / ${total} · ${table}` : "Checking…"))
+      const a = document.createElement("a")
+      a.href = URL.createObjectURL(new Blob([backup.text], { type: "application/json" }))
+      a.download = backupFileName(backup.manifest.exported_at)
+      a.click()
+      toast.success(`Complete backup downloaded: ${backup.tables} tables, ${backup.rows.toLocaleString("en-IN")} rows.`)
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : String(e), { duration: 15000 })
+    } finally {
+      setBusy(null)
+    }
+  }
+  return (
+    <div className="space-y-1">
+      <Button size="sm" onClick={run} disabled={busy !== null}>
+        <Database /> {busy ? `Exporting… ${busy}` : "Complete database backup (JSON)"}
+      </Button>
+      <p className="text-xs text-muted-foreground">Every table, every row (accounts, audit trail and settings included), checked complete before it downloads. Not included: sign-in tokens and Storage file contents.</p>
+    </div>
+  )
+}
+
+/**
  * Shared database (Supabase): business data is the same for every approved user. Nothing here can wipe, reset or
  * replace it — recovery uses the database's backups / point-in-time recovery (D-9). Dev may export a read-only copy
  * (system administration; also the rollback path). Go-live setup adds the three company tankers if missing.
@@ -445,9 +486,15 @@ function SharedDataPanel() {
         <CardContent className="space-y-3 text-sm">
           <p className="text-xs text-muted-foreground">Reset, Clear all data and Restore from file aren&apos;t available on the shared database. Recovery uses the database&apos;s own backups.</p>
           {roleCan(role, "system") && (
-            <Button variant="outline" size="sm" onClick={() => downloadBackup("vishal-erp-shared-export")}>
-              <Download /> Export (read-only copy)
-            </Button>
+            <div className="space-y-3">
+              <CompleteBackupButton />
+              <div className="space-y-1">
+                <Button variant="outline" size="sm" onClick={() => downloadBackup("vishal-erp-shared-export")}>
+                  <Download /> Export (read-only copy)
+                </Button>
+                <p className="text-xs text-muted-foreground">The app&apos;s own format: restores into one browser. Not a complete backup — no accounts, audit trail or customer access.</p>
+              </div>
+            </div>
           )}
         </CardContent>
       </Card>
