@@ -35,6 +35,7 @@ import {
   monthEnd,
   monthOf,
   NO_FILTERS,
+  paidOnBills,
   sectionCards,
   textKey,
   VALIDITY_LABEL,
@@ -145,7 +146,13 @@ export function ExpensePage({ section }: { section: ExpenseSection }) {
   }, [rows, all, d, broker, section])
 
   // The two summary cards: this section's records as filtered on screen (dates and every other filter).
-  const cards = useMemo(() => sectionCards(section, shown), [section, shown])
+  // Broker → Bills (owner, 4 Dec 2026): Total Amount Paid = what was paid on the bills shown — the payments allocated to
+  // them (full and partial, added) + Amount Paid on older bills. Payments are separate records since 2 Dec 2026, so the
+  // bills' own Amount Paid alone read ₹0.00. The Payments tab keeps Σ the payments shown.
+  const cards = useMemo(
+    () => (broker && tab !== "payments" ? { ...sectionCards(section, shown), paid: paidOnBills(shown, d.allocations) } : sectionCards(section, shown)),
+    [section, shown, broker, tab, d.allocations]
+  )
 
   if (!expenseSectionAllowed(role, section)) return <NoAccess what={meta.title} />
   if (!d.ready) return <PageSkeleton />
@@ -370,7 +377,9 @@ export function ExpensePage({ section }: { section: ExpenseSection }) {
               hint={scopeHint}
               info={
                 broker
-                  ? "Σ payments to brokers shown by the filters + Amount Paid recorded on older bills. Each amount counted once; a bill or opening balance is never a payment."
+                  ? tab === "payments"
+                    ? "Σ the payments to brokers shown by the filters (the money paid)."
+                    : "Σ paid on the bills shown by the filters: every payment allocated to a bill (full and partial payments added together) + Amount Paid recorded on older bills. Each payment counted once, on the bill it settles; opening balances are not invoices. Per bill, paid + outstanding = the bill amount."
                   : section === "FINE"
                     ? "Σ the amounts of the fines shown by the filters that are marked Paid. An unpaid fine counts ₹0.00 until it is marked Paid (fines are paid in full; part-payments aren't recorded)."
                     : `Σ the amounts of the ${meta.title.toLowerCase()} entries shown by the filters. Each entry is a payment made on its transaction date.`

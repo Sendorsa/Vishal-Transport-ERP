@@ -714,6 +714,51 @@ async function main() {
     assert.equal(keep(), kept, "Restore from a file keeps this browser's Expense (the file's Expense isn't restored)")
   }
 
+  /* Broker Charges → Bills → Total Amount Paid (owner, 4 Dec 2026): what was paid on the bills — every payment allocated
+     to them, partial payments added, each counted once — beside Outstanding and Dues Pending. */
+  {
+    const { paidOnBills, billOutstanding, duesPending } = await import("@/domain/expenses")
+    setRole("DEV")
+    const PB = "Paid Check Broker"
+    await api.brokers.create(PB)
+    // A Broker month this check hasn't locked (earlier sections lock some — Expense locks are permanent).
+    const locked = readCollection("expense_month_locks")
+    const month = ["2026-10", "2026-09", "2026-08", "2026-07"].find((m) => !isMonthLocked(locked, "BROKER", m))!
+    const day = (d: string) => `${month}-${d}`
+    const bill = (no: string, amount: number, date = day("20")) => api.expenses.create(base("BROKER", { broker: PB, billNo: no, description: "Bunk", amount, date, settlement: "CREDIT" }))
+    const pay = (amount: number, to: { billId: string; amount: number }[]) => api.expenses.create(base("BROKER", { entryType: "PAYMENT", broker: PB, paidAmount: amount, date: day("25"), paymentDate: day("25"), paymentMode: "UPI" }), { allocate: to, confirmSameDay: true }) // a second same-day payment: confirmed, as the dialog does
+    /** The Bills tab as the page works it out, from fresh reads (what a page refresh loads): paid, Σ outstanding, Dues Pending. */
+    const tab = async (only?: string[]) => {
+      const records = (await api.expenses.list()).filter((x) => x.broker === PB)
+      const bills = records.filter((x) => x.entryType === "CHARGE" && (!only || only.includes(x.id)))
+      const allocs = await api.brokerAllocations.list()
+      return { paid: paidOnBills(bills, allocs), outstanding: round2(bills.reduce((t, x) => t + billOutstanding(x, allocs), 0)), dues: duesPending(records, allocs, textKey(PB)) }
+    }
+    const b1 = await bill("PB-1", 10000)
+    assert.deepEqual(await tab(), { paid: 0, outstanding: 10000, dues: 10000 }, "₹10,000 bill, no payment: paid ₹0, outstanding ₹10,000")
+    await pay(5000, [{ billId: b1.id, amount: 5000 }])
+    assert.deepEqual(await tab(), { paid: 5000, outstanding: 5000, dues: 5000 }, "a ₹5,000 partial payment: paid ₹5,000, outstanding ₹5,000")
+    const p2 = await pay(5000, [{ billId: b1.id, amount: 5000 }])
+    assert.deepEqual(await tab(), { paid: 10000, outstanding: 0, dues: 0 }, "a second ₹5,000: paid ₹10,000 (both added), outstanding ₹0")
+    // Several bills, full and partial payments, one payment split over two bills.
+    const b2 = await bill("PB-2", 8000)
+    const b3 = await bill("PB-3", 3000, day("10"))
+    await pay(9000, [{ billId: b2.id, amount: 8000 }, { billId: b3.id, amount: 1000 }])
+    assert.deepEqual(await tab(), { paid: 19000, outstanding: 2000, dues: 2000 }, "mixed: PB-1 paid in two parts, PB-2 in full, PB-3 in part")
+    // The filters: only the bills shown count (e.g. a date range holding PB-3 alone).
+    assert.deepEqual(await tab([b3.id]), { paid: 1000, outstanding: 2000, dues: 2000 }, "filtered to one bill: its own paid and outstanding; Dues Pending stays all months")
+    // Never twice: payment records beside the bills add nothing (their money is counted on the bills they settle).
+    const allNow = (await api.expenses.list()).filter((x) => x.broker === PB)
+    assert.equal(paidOnBills(allNow, await api.brokerAllocations.list()), 19000, "bills and payments together: each payment counted once")
+    // Editing a payment's details changes nothing paid; removing one takes its allocations (and its amount) away.
+    const p1 = (await api.expenses.list()).find((x) => x.broker === PB && x.entryType === "PAYMENT" && x.id !== p2.id && x.paidAmount === 5000)!
+    await api.expenses.update(p1.id, { ...base("BROKER", { entryType: "PAYMENT", broker: PB, paidAmount: 5000, paymentDate: p1.paymentDate, paymentMode: "UPI", date: p1.date }), remarks: "UTR corrected" }, undefined, { confirmSameDay: true })
+    assert.deepEqual(await tab(), { paid: 19000, outstanding: 2000, dues: 2000 }, "a payment edited (details): unchanged")
+    await api.expenses.remove(p2.id, "Entered twice")
+    assert.deepEqual(await tab(), { paid: 14000, outstanding: 7000, dues: 7000 }, "a payment removed: PB-1 back to ₹5,000 paid, ₹5,000 outstanding")
+    assert.ok((await tab()).paid + (await tab()).outstanding === 21000, "paid + outstanding = Σ bill amounts")
+  }
+
   console.log("expenses: all checks passed")
 }
 

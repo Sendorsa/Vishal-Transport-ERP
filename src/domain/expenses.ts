@@ -242,6 +242,14 @@ export const allocatedFromPayment = (paymentId: string, allocs: Pick<BrokerAlloc
 /** What is still owed on a bill (or opening balance). */
 export const billOutstanding = (bill: Pick<Expense, "id" | "amount" | "paidAmount">, allocs: Pick<BrokerAllocation, "billId" | "paymentId" | "amount">[]) =>
   round2(Math.max(0, bill.amount - bill.paidAmount - allocatedToBill(bill.id, allocs)))
+/**
+ * Broker Charges → Bills → Total Amount Paid (owner, 4 Dec 2026): what has been paid on the bills given — for each bill
+ * (CHARGE; opening balances aren't invoices) the Amount Paid recorded on an older bill + every payment allocated to it,
+ * partial payments added together. Each allocation is counted once, on its own bill; payments themselves are never
+ * added here (that would count the same money twice). Per bill, paid + billOutstanding = the bill amount.
+ */
+export const paidOnBills = (bills: Pick<Expense, "id" | "section" | "entryType" | "paidAmount">[], allocs: Pick<BrokerAllocation, "billId" | "paymentId" | "amount">[]) =>
+  round2(bills.filter((x) => x.section === "BROKER" && x.entryType === "CHARGE").reduce((t, x) => t + x.paidAmount + allocatedToBill(x.id, allocs), 0))
 /** What a payment has not settled on any bill: an advance with the broker. */
 export const paymentAdvance = (payment: Pick<Expense, "id" | "paidAmount">, allocs: Pick<BrokerAllocation, "billId" | "paymentId" | "amount">[]) =>
   round2(Math.max(0, payment.paidAmount - allocatedFromPayment(payment.id, allocs)))
