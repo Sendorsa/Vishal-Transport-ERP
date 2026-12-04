@@ -41,6 +41,9 @@ const STATUS: Record<string, { label: string; tone: Tone }> = {
   VTHPL: { label: "VTHPL", tone: "violet" },
 }
 
+/** A status's label as the badge shows it (e.g. MAINTENANCE → "In workshop") — also the business CSV export's. */
+export const statusLabel = (status: string) => STATUS[status]?.label ?? status
+
 export function StatusBadge({
   status,
   label,

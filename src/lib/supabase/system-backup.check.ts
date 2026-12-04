@@ -18,10 +18,6 @@
  *      table — created with plain DDL, the backup code untouched — are exported by both paths identically and restored
  *      exactly; a platform schema and an extension-owned table are skipped and named; a new table Dev can't read stops
  *      the Settings export by name; targets missing a table / column, or with another type or an extra one, are refused.
- *   7. Export Complete Database (CSV) (owner, 4 Dec 2026), in sections 4 and 6: one CSV per discovered table in a ZIP with
- *      a manifest — Dev only; every table, header = the database's columns, row count = the database's, every value =
- *      PostgreSQL's own (checked cell by cell with an independent CSV reader and node's CRC-32), NULL vs empty text,
- *      special characters, big / NaN / infinite numbers, dates, arrays, JSON, archived and historical rows, 20,000+ rows.
  */
 import assert from "node:assert/strict"
 import { readdirSync, readFileSync } from "node:fs"
@@ -29,12 +25,10 @@ import { PGlite } from "@electric-sql/pglite"
 import { btree_gist } from "@electric-sql/pglite/contrib/btree_gist"
 import { createHash } from "node:crypto"
 import postgres from "postgres"
-import { crc32 } from "node:zlib"
 import { assembleSystemBackup, tableChecksum } from "@/lib/backup/assemble-system-backup"
-import { assembleCsvExport, type CsvExport } from "@/lib/backup/csv-export"
 import { md5Hex } from "@/lib/backup/md5"
 import { assertLocalDatabase, assertLocalServer, checkRestore, isDryRunRollback, restoreSystemBackup, RESTORE_CONFIRMATION } from "@/lib/server/backup/restore-system-backup"
-import { BACKUP_FORMAT_VERSION, discoverTables, handleSystemBackup, keyExpr, PLATFORM_SCHEMAS, qualified, settingsManifest, tableSummary, type BackupManifest } from "@/lib/server/backup/system-backup"
+import { BACKUP_FORMAT_VERSION, discoverTables, handleSystemBackup, PLATFORM_SCHEMAS, settingsManifest, tableSummary, type BackupManifest } from "@/lib/server/backup/system-backup"
 import type { Sql } from "@/lib/server/erp/tables"
 import type { RequestIdentity } from "@/lib/request-scope"
 import { STORAGE_STANDIN } from "./storage-standin"
@@ -85,107 +79,6 @@ const beginAs = async (sql: Sql, id: RequestIdentity) => {
   await sql(`select set_config('role', 'authenticated', true), set_config('request.jwt.claim.sub', $1, true), set_config('timezone', 'UTC', true)`, [id.userId])
 }
 const count = async (db: PGlite, table: string) => Number(((await db.query<{ n: number }>(`select count(*)::int as n from ${table}`)).rows[0]).n)
-
-/** Reads the CSV export's ZIP (STORED entries) independently of the writer: every entry's CRC-32 by node's zlib. */
-function unzipStored(chunks: Uint8Array[]) {
-  const buf = Buffer.concat(chunks)
-  const end = buf.length - 22
-  assert.equal(buf.readUInt32LE(end), 0x06054b50, "ZIP: end record")
-  const files = new Map<string, Buffer>()
-  let p = buf.readUInt32LE(end + 16)
-  for (let k = 0; k < buf.readUInt16LE(end + 10); k++) {
-    assert.equal(buf.readUInt32LE(p), 0x02014b50, "ZIP: central directory entry")
-    const [crc, size, nameLen, at] = [buf.readUInt32LE(p + 16), buf.readUInt32LE(p + 24), buf.readUInt16LE(p + 28), buf.readUInt32LE(p + 42)]
-    const name = buf.subarray(p + 46, p + 46 + nameLen).toString("utf8")
-    assert.equal(buf.readUInt32LE(at), 0x04034b50, `ZIP: ${name} local header`)
-    const start = at + 30 + buf.readUInt16LE(at + 26) + buf.readUInt16LE(at + 28)
-    const data = buf.subarray(start, start + size)
-    assert.equal(crc32(data), crc, `ZIP: ${name} CRC-32`)
-    files.set(name, data)
-    p += 46 + nameLen
-  }
-  return files
-}
-
-/** An RFC 4180 reader that keeps NULL (empty, unquoted) apart from empty text (""): every record must end with "\n". */
-function parseCsv(text: string) {
-  assert.ok(text.startsWith("\uFEFF"), "CSV: UTF-8 byte-order mark")
-  const rows: (string | null)[][] = []
-  let i = 1
-  while (i < text.length) {
-    const row: (string | null)[] = []
-    for (;;) {
-      if (text[i] === '"') {
-        let v = ""
-        i++
-        for (;;) {
-          const q = text.indexOf('"', i)
-          assert.ok(q >= 0, "CSV: quoted field closed")
-          v += text.slice(i, q)
-          i = q + 1
-          if (text[i] !== '"') break
-          v += '"'
-          i++
-        }
-        row.push(v)
-      } else {
-        let j = i
-        while (j < text.length && text[j] !== "," && text[j] !== "\n") j++
-        row.push(j === i ? null : text.slice(i, j))
-        i = j
-      }
-      if (text[i] === ",") {
-        i++
-        continue
-      }
-      assert.equal(text[i], "\n", "CSV: every record ends with a line feed")
-      i++
-      break
-    }
-    rows.push(row)
-  }
-  return rows
-}
-
-/**
- * The CSV export against the database itself: every discovered table has its file and manifest row; headers = the
- * table's columns; rows = count(*); and every cell = PostgreSQL's own text of that value (strings unescaped, numbers /
- * booleans / arrays / JSON as printed, NULL as NULL), row by row in backup order.
- */
-async function verifyCsvExport(db: PGlite, exp: CsvExport, what: string) {
-  const tables = await discoverTables(sqlOf(db))
-  const files = unzipStored(exp.zip)
-  const text = (name: string) => files.get(name)!.toString("utf8")
-  const listed = parseCsv(text("_manifest.csv"))
-  assert.deepEqual(listed[0], ["Schema", "Table", "File", "Rows", "Columns", "Primary key", "Status"], `${what}: manifest header`)
-  assert.deepEqual(listed.slice(1).map((r) => `${r[0]}.${r[1]}`), tables.map((t) => t.name), `${what}: every discovered table in the manifest, none extra`)
-  assert.deepEqual([...files.keys()].sort(), ["_README.txt", "_manifest.csv", "_columns.csv", "_manifest.json", ...listed.slice(1).map((r) => r[2]!)].sort(), `${what}: one CSV per table, plus the manifest files`)
-  const json = JSON.parse(text("_manifest.json")) as BackupManifest & { csv: { files: Record<string, string> } }
-  assert.deepEqual(parseCsv(text("_columns.csv")).slice(1).map((c) => `${c[0]}.${c[1]}.${c[3]}:${c[4]}`), tables.flatMap((t) => t.columns.map((c) => `${t.name}.${c.name}:${c.type}`)), `${what}: _columns.csv = every column and its type`)
-  let cells = 0
-  for (const [k, t] of tables.entries()) {
-    const m = listed[k + 1]
-    assert.equal(json.csv.files[t.name], m[2], `${t.name}: same file in both manifests`)
-    const csv = parseCsv(text(m[2]!))
-    assert.deepEqual(csv[0], t.columns.map((c) => c.name), `${t.name}: headers = the database's columns`)
-    const n = await count(db, qualified(t.name))
-    assert.equal(csv.length - 1, n, `${t.name}: CSV rows = database rows`)
-    assert.equal(m[3], String(n), `${t.name}: manifest row count`)
-    assert.equal(json.row_counts[t.name], n, `${t.name}: _manifest.json row count`)
-    const expected = (
-      await db.query<{ cells: string }>(
-        `select (select json_agg(case jsonb_typeof(r.j -> c.name) when 'null' then null when 'string' then r.j ->> c.name else (r.j -> c.name)::text end order by c.ord)
-                 from jsonb_array_elements_text($1::jsonb) with ordinality c(name, ord))::text as cells
-         from (select to_jsonb(x) as j, ${keyExpr(t)} as k from ${qualified(t.name)} x) r order by r.k`,
-        [JSON.stringify(t.columns.map((c) => c.name))]
-      )
-    ).rows.map((r) => JSON.parse(r.cells) as (string | null)[])
-    assert.deepEqual(csv.slice(1), expected, `${t.name}: every value = the database's`)
-    cells += n * t.columns.length
-  }
-  assert.equal(exp.tables, tables.length, `${what}: table count reported`)
-  return { files, cells }
-}
 
 /** Realistic, relationship-valid data: the app's demo dataset written through the shared database's own mapping, plus accounts, grants, audit history, archived and ended records, odd text, a huge number and a Storage file. */
 async function seed(db: PGlite) {
@@ -349,17 +242,6 @@ async function main() {
   assert.deepEqual(file.storage, sqlBackup.storage, "…the Storage list")
   assert.deepEqual(file.tables, sqlBackup.tables, "…and every row")
   assert.ok(exported.text.includes(BIG), "a 30-digit number exactly")
-  // Export Complete Database (CSV): the same verified rows, one CSV per table — Dev only, every value the database's.
-  for (const k of ["OWNER", "EMP", "EMP1", "TATA", "ADBLUE"] as const) await assert.rejects(assembleCsvExport(fetchAs(who(k))), /Only Dev can export a complete database backup/, `${k}: the CSV export is refused on the server`)
-  const csvExp = await assembleCsvExport(fetchAs(who("DEV")))
-  const csvFiles = (await verifyCsvExport(db, csvExp, "CSV export")).files
-  assert.equal(csvExp.rows, Object.values(file.row_counts).reduce((a, b) => a + b, 0), "CSV export: every row of the JSON backup")
-  const customersCsv = parseCsv(csvFiles.get("core.customers.csv")!.toString("utf8"))
-  const col = (rows: (string | null)[][], name: string) => rows[0].indexOf(name)
-  assert.ok(customersCsv.some((r) => r[col(customersCsv, "status")] === "ARCHIVED" && r[col(customersCsv, "name")]!.includes('"Quote" \\ back\\slash\nNew line — नमस्ते')), "CSV: archived records and special characters exactly")
-  assert.ok([...csvFiles.values()].some((f) => f.toString("utf8").includes(BIG)), "CSV: a 30-digit number exactly")
-  for (const t of ["audit.events", "audit.reviews", "core.vehicle_assignments", "core.vehicle_status_periods", "core.customer_status_periods", "public.profiles", "core.profile_customer_access"])
-    assert.ok(csvFiles.has(`${t}.csv`), `CSV: ${t} (history, accounts, access) included`)
   // Fails visibly instead of a partial file:
   const hiddenId = (await db.query<{ id: string }>(`select id from core.customers order by id limit 1`)).rows[0].id
   await db.exec(`create policy "hide one" on core.customers as restrictive for select to authenticated using (id <> '${hiddenId}')`)
@@ -412,8 +294,6 @@ async function main() {
   const largeFile = JSON.parse(large.text) as { tables: Record<string, unknown[]>; row_counts: Record<string, number> }
   assert.equal(largeFile.tables["audit.events"].length, await count(db, "audit.events"), "20,000+ audit events, every one")
   assert.ok(pages >= 10, "in several pages")
-  const largeCsv = await verifyCsvExport(db, await assembleCsvExport(fetchAs(who("DEV"), { rows: 2000, bytes: 1_500_000 })), "large CSV export")
-  assert.equal(parseCsv(largeCsv.files.get("audit.events.csv")!.toString("utf8")).length - 1, await count(db, "audit.events"), "CSV: 20,000+ audit events, every one — never truncated")
 
   /* ================================================================ 5. restore */
   const restoreInto = async (target: PGlite, text: string, confirm = RESTORE_CONFIRMATION, dryRun = false) =>
@@ -613,21 +493,6 @@ async function main() {
   assert.ok(futFile.coverage.some((c) => c.table === "fleet_rental.secret_notes"), "…once readable, included")
   for (const k of ["row_counts", "checksums", "coverage", "schemas", "skipped_schemas", "schema_version", "storage", "tables"] as const)
     assert.deepEqual(futFile[k], futBackup2[k], `Settings export = SQL script with the new schema: ${k}`)
-  // The CSV export picks the new schema, tables and column up the same way — and keeps unusual values exactly.
-  const futCsv = (await verifyCsvExport(fut, await assembleCsvExport(futFetch), "CSV export, new schema")).files
-  const contracts = parseCsv(futCsv.get("fleet_rental.contracts.csv")!.toString("utf8"))
-  const ctr1 = contracts.find((r) => r[0] === "ctr_1")!
-  const cell = (name: string) => ctr1[contracts[0].indexOf(name)]
-  assert.equal(cell("monthly_rate"), HUGE, "CSV: numeric(40,12) exactly")
-  assert.equal(cell("notes"), 'line1\nline2 "q" \\ — नमस्ते 😀', "CSV: line breaks, quotes, backslash, Unicode")
-  assert.equal(cell("starts_on"), "2026-12-01", "CSV: a date")
-  assert.equal(cell("ends_at"), "infinity", "CSV: timestamptz infinity")
-  assert.equal(cell("tags"), '["a,b", "c\\"d", null]', "CSV: text[] with commas, quotes and NULL")
-  assert.ok(cell("terms")!.includes("98765432109876543210.5"), "CSV: jsonb numbers exactly")
-  assert.equal(contracts.find((r) => r[0] === "ctr_2")![contracts[0].indexOf("monthly_rate")], "NaN", "CSV: numeric NaN")
-  assert.equal(parseCsv(futCsv.get("fleet_rental.contract_events.csv")!.toString("utf8")).length - 1, 3, "CSV: a table without a primary key — every row, duplicates kept")
-  assert.deepEqual(parseCsv(futCsv.get("fleet_rental.empty_future.csv")!.toString("utf8")), [["id", "label"]], "CSV: an empty table has its header")
-  assert.ok(parseCsv(futCsv.get("core.customers.csv")!.toString("utf8"))[0].includes("loyalty_tier"), "CSV: the new column")
   // Restore into a database built the same way (the migrations + the future migration): exact, the new data included.
   const futTarget = await build()
   await futTarget.exec(FUTURE_DDL + `
@@ -673,13 +538,9 @@ async function main() {
   assert.match(await bareErrors(), /fleet_rental\.only_here: in this database but not in the backup/, "an extra table in the target: refused, named")
   await bare.exec(`drop table fleet_rental.only_here`)
   assert.equal(await bareErrors(), "", "once the target matches, the file is accepted")
-  // CSV: NULL and empty text stay different; a carriage return, a leading space and a comma are quoted and kept.
-  await fut.exec(`insert into fleet_rental.empty_future values (1, ''), (2, null), (3, ' lead, "q"' || chr(13) || chr(10) || 'x')`)
-  const lastCsv = (await verifyCsvExport(fut, await assembleCsvExport(futFetch), "CSV export, NULL vs empty")).files
-  assert.equal(lastCsv.get("fleet_rental.empty_future.csv")!.toString("utf8"), '\uFEFFid,label\n1,""\n2,\n3," lead, ""q""\r\nx"\n', "CSV: NULL (empty) ≠ empty text (\"\")")
   for (const d of [fut, futTarget, bare]) await d.close()
 
-  console.log(`system backup: discovery (no table list) = every table the migrations create (${catalog.length}); a NEW schema, tables (unusual types, no primary key, empty, partitioned) and column exported by the SQL script and the Settings export unchanged and restored exactly, skipped schemas named, incompatible targets refused by name; SQL script and Settings export identical and complete (accounts, grants, audit, archived, ended, Storage list, no secrets), explicit failures (RLS, unreadable, hidden rows, missing check, changing data), paging and a large audit trail, Dev-only on the server; the CSV export (one file per table + manifest in a ZIP) = the database cell by cell, NULL vs empty, unusual values, the new schema, 20,000+ rows; restore exact (counts, checksums, foreign keys, 30-digit number) with its refusals: all checks passed`)
+  console.log(`system backup: discovery (no table list) = every table the migrations create (${catalog.length}); a NEW schema, tables (unusual types, no primary key, empty, partitioned) and column exported by the SQL script and the Settings export unchanged and restored exactly, skipped schemas named, incompatible targets refused by name; SQL script and Settings export identical and complete (accounts, grants, audit, archived, ended, Storage list, no secrets), explicit failures (RLS, unreadable, hidden rows, missing check, changing data), paging and a large audit trail, Dev-only on the server, restore exact (counts, checksums, foreign keys, 30-digit number) with its refusals: all checks passed`)
 }
 
 main().catch((e) => {

@@ -31,8 +31,10 @@ do $$
 declare
   why constant text := 'Production clean reset, accounts preserved (owner-approved, 4 Nov 2026)';
   -- Children before parents (foreign keys). Every one is emptied (fuel stations: all but dv_tanker).
+  -- Maintenance is the exception: its invoices go FIRST and take their items and attachments with them (on delete
+  -- cascade) — an archived invoice's guards refuse a separate delete of its items or attachments (review, 3 Dec 2026).
   cleared constant text[] := array['core.profile_customer_access', 'finance.payment_allocations', 'finance.payments', 'billing.invoice_line_trips', 'billing.invoice_lines', 'billing.invoices',
-    'ops.trips', 'ops.tyre_payment_allocations', 'ops.tyre_payments', 'ops.tyre_invoice_items', 'ops.tyre_invoices', 'ops.tyre_masters', 'ops.maintenance_attachments', 'ops.maintenance_invoice_items', 'ops.maintenance_invoices', 'ops.maintenance_masters', 'fuel.adblue_payment_allocations', 'fuel.adblue_payments', 'fuel.adblue_entries', 'fuel.adblue_purchases', 'fuel.adblue_vendors', 'fuel.diesel_entries', 'fuel.industrial_supply_allocations', 'fuel.industrial_supplies', 'fuel.tanker_loads', 'fuel.tanker_transfers', 'fuel.tanker_adjustments',
+    'ops.trips', 'ops.tyre_payment_allocations', 'ops.tyre_payments', 'ops.tyre_invoice_items', 'ops.tyre_invoices', 'ops.tyre_masters', 'ops.maintenance_invoices', 'ops.maintenance_invoice_items', 'ops.maintenance_attachments', 'ops.maintenance_masters', 'fuel.adblue_payment_allocations', 'fuel.adblue_payments', 'fuel.adblue_entries', 'fuel.adblue_purchases', 'fuel.adblue_vendors', 'fuel.diesel_entries', 'fuel.industrial_supply_allocations', 'fuel.industrial_supplies', 'fuel.tanker_loads', 'fuel.tanker_transfers', 'fuel.tanker_adjustments',
     'fuel.tankers', 'core.vehicle_assignments', 'core.vehicle_status_periods', 'core.customer_route_rates', 'core.customer_pricing', 'core.customer_status_periods',
     'core.month_locks', 'core.vehicle_driver_periods', 'core.vehicle_company_periods', 'core.vehicle_document_alerts', 'core.vehicles', 'core.drivers', 'core.customers', 'fuel.fuel_stations'];
   -- Tables whose rows carry their own audit record id (child rows are covered by their parent's event).

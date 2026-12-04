@@ -19,7 +19,7 @@
 -- STEP 1 — preview (read-only): run this SELECT alone and compare with the backup's row_counts.
 select t as "table", (xpath('/row/c/text()', query_to_xml(format('select count(*) as c from %s', t), false, true, '')))[1]::text::int as rows
 from unnest(array[
-  'finance.payment_allocations', 'finance.payments', 'billing.invoice_line_trips', 'billing.invoice_lines', 'billing.invoices', 'ops.trips', 'ops.tyre_payment_allocations', 'ops.tyre_payments', 'ops.tyre_invoice_items', 'ops.tyre_invoices', 'ops.tyre_masters', 'ops.maintenance_attachments', 'ops.maintenance_invoice_items', 'ops.maintenance_invoices', 'ops.maintenance_masters', 
+  'finance.payment_allocations', 'finance.payments', 'billing.invoice_line_trips', 'billing.invoice_lines', 'billing.invoices', 'ops.trips', 'ops.tyre_payment_allocations', 'ops.tyre_payments', 'ops.tyre_invoice_items', 'ops.tyre_invoices', 'ops.tyre_masters', 'ops.maintenance_invoices', 'ops.maintenance_invoice_items', 'ops.maintenance_attachments', 'ops.maintenance_masters', 
   'fuel.adblue_payment_allocations', 'fuel.adblue_payments', 'fuel.adblue_entries', 'fuel.adblue_purchases', 'fuel.adblue_vendors', 'fuel.diesel_entries', 'fuel.industrial_supply_allocations', 'fuel.industrial_supplies', 'fuel.tanker_loads', 'fuel.tanker_transfers', 'fuel.tanker_adjustments',
   'fuel.tankers', 'core.vehicle_assignments', 'core.vehicle_status_periods', 'core.customer_route_rates', 'core.customer_pricing',
   'core.customer_status_periods', 'core.vehicle_driver_periods', 'core.vehicle_company_periods', 'core.vehicle_document_alerts', 'core.vehicles', 'core.drivers', 'core.customers', 'fuel.fuel_stations'
@@ -34,6 +34,8 @@ declare
   why constant text := 'Go-live reset of business data (owner-approved, 3 Nov 2026)';
   -- Children before parents (foreign keys). Tables with an "id" get one DELETED event per row; the child rows of a
   -- parent (periods, pricing, routes, lines, allocations) are covered by their parent's event.
+  -- Maintenance is the exception: its invoices go FIRST and take their items and attachments with them (on delete
+  -- cascade) — an archived invoice's guards refuse a separate delete of its items or attachments (review, 3 Dec 2026).
   audited constant text[] := array['finance.payments', 'billing.invoices', 'ops.trips', 'ops.tyre_payments', 'ops.tyre_invoices', 'ops.tyre_masters', 'ops.maintenance_invoices', 'ops.maintenance_masters', 'fuel.adblue_payments', 'fuel.adblue_entries', 'fuel.adblue_purchases', 'fuel.adblue_vendors',
     'fuel.diesel_entries', 'fuel.industrial_supplies', 'fuel.tanker_loads', 'fuel.tanker_transfers', 'fuel.tanker_adjustments', 'fuel.tankers', 'core.vehicles',
     'core.drivers', 'core.customers', 'fuel.fuel_stations'];
@@ -85,7 +87,7 @@ begin
   -- Invoiced trips are locked to their invoice: release them first (an invoice_id-only change, as cancelling does).
   if to_regclass('ops.trips') is not null then update ops.trips set invoice_id = null where invoice_id is not null; end if;
 
-  foreach t in array array['core.profile_customer_access', 'finance.payment_allocations', 'finance.payments', 'billing.invoice_line_trips', 'billing.invoice_lines', 'billing.invoices', 'ops.trips', 'ops.tyre_payment_allocations', 'ops.tyre_payments', 'ops.tyre_invoice_items', 'ops.tyre_invoices', 'ops.tyre_masters', 'ops.maintenance_attachments', 'ops.maintenance_invoice_items', 'ops.maintenance_invoices', 'ops.maintenance_masters', 
+  foreach t in array array['core.profile_customer_access', 'finance.payment_allocations', 'finance.payments', 'billing.invoice_line_trips', 'billing.invoice_lines', 'billing.invoices', 'ops.trips', 'ops.tyre_payment_allocations', 'ops.tyre_payments', 'ops.tyre_invoice_items', 'ops.tyre_invoices', 'ops.tyre_masters', 'ops.maintenance_invoices', 'ops.maintenance_invoice_items', 'ops.maintenance_attachments', 'ops.maintenance_masters', 
     'fuel.adblue_payment_allocations', 'fuel.adblue_payments', 'fuel.adblue_entries', 'fuel.adblue_purchases', 'fuel.adblue_vendors', 'fuel.diesel_entries', 'fuel.industrial_supply_allocations', 'fuel.industrial_supplies', 'fuel.tanker_loads', 'fuel.tanker_transfers', 'fuel.tanker_adjustments',
     'fuel.tankers', 'core.vehicle_assignments', 'core.vehicle_status_periods', 'core.customer_route_rates', 'core.customer_pricing',
     'core.customer_status_periods', 'core.vehicle_driver_periods', 'core.vehicle_company_periods', 'core.vehicle_document_alerts', 'core.vehicles', 'core.drivers', 'core.customers', 'fuel.fuel_stations'] loop

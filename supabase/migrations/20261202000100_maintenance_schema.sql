@@ -6,7 +6,9 @@
 -- 36-maintenance-post-apply.sql.
 --
 -- Requires (checked below, by object): the audit system and the 16 Nov 2026 delete rule (private.can(…, 'delete') =
--- Owner / Dev), month locks, vehicle assignment history and Supabase Storage (storage.objects). Of their objects it
+-- Owner / Dev), month locks, vehicle assignment history, Supabase Storage (storage.objects) readable past its row level
+-- security by the role running this, and — because both check the exact text of the two functions this migration extends
+-- and would refuse to run after it — the Expense migration (20261128000000) and the EMP 1 profile (20261129000100). Of their objects it
 -- changes only two functions, each rebuilt from its CURRENT definition on this database and verified before COMMIT:
 -- private.module_resource gains ONE mapping ('Maintenance' → 'maintenance'), and private.changed_modules (the 20-second
 -- change polling) is wrapped so it names Maintenance only to roles with Maintenance access. It adds one RESTRICTIVE read
@@ -59,8 +61,21 @@ begin
   if exists (select 1 from core.role_permissions where permission = '*' and role::text <> 'DEV') then
     raise exception 'Maintenance migration stopped: a role other than DEV holds ''*'' and would get Maintenance. Nothing was changed.';
   end if;
+  -- Order (review, 3 Dec 2026): Expense and EMP 1 check the exact text of module_resource / changed_modules before
+  -- replacing them, so applied after this migration they would refuse for ever. They must already be in.
+  if to_regnamespace('expense') is null or to_regclass('expense.entries') is null
+     or not exists (select 1 from pg_enum where enumtypid = 'public.erp_role'::regtype and enumlabel = 'EMP1')
+     or to_regprocedure('private.expense_section_ok(text)') is null then
+    raise exception 'Maintenance migration stopped: apply the Expense migration (20261128000000) and the EMP 1 role and profile (20261129000000, 20261129000100) first — applied after this one they could never run. Nothing was changed.';
+  end if;
   if to_regclass('storage.objects') is null or to_regclass('storage.buckets') is null then
     raise exception 'Maintenance migration stopped: Supabase Storage (storage.objects, storage.buckets) is missing. Nothing was changed.';
+  end if;
+  -- The attachment checks (and 20261202000200's file cleanup) read storage.objects as the role running this: it must see
+  -- every row (superuser or BYPASSRLS) and may read the table — otherwise a stored file would look absent.
+  if not coalesce((select r.rolsuper or r.rolbypassrls from pg_roles r where r.rolname = current_user), false)
+     or not has_table_privilege(current_user, 'storage.objects', 'SELECT') or not has_table_privilege(current_user, 'storage.buckets', 'SELECT') then
+    raise exception 'Maintenance migration stopped: the role running it (%) can''t read storage.objects / storage.buckets past their row level security. Nothing was changed.', current_user;
   end if;
   -- module_resource is rebuilt from its current text below: it must be the shape every earlier migration wrote.
   select prosrc into src from pg_proc where oid = 'private.module_resource(text)'::regprocedure
@@ -95,7 +110,7 @@ create unique index maintenance_masters_name_key on ops.maintenance_masters (kin
 /* ------------------------------------------------------------------ invoices and their items */
 
 create table ops.maintenance_invoices (
-  id text primary key default private.new_id('mnt'),
+  id text primary key default private.new_id('mnt') check (id ~ '^[A-Za-z0-9_-]{1,64}$'), -- part of every bill's Storage path
   invoice_no text not null check (btrim(invoice_no) <> '' and length(invoice_no) <= 60),
   -- The duplicate warning's key (same supplier + same number, spaces / case ignored). Never unique: a warning only.
   invoice_no_key text generated always as (upper(btrim(regexp_replace(invoice_no, '\s+', ' ', 'g')))) stored,
@@ -107,9 +122,10 @@ create table ops.maintenance_invoices (
   supplier_kind text not null default 'SUPPLIER' check (supplier_kind = 'SUPPLIER'),
   supplier_id text not null,
   supplier_name text not null check (btrim(supplier_name) <> '' and length(supplier_name) <= 120), -- as when chosen
-  service_km integer not null check (service_km >= 0), -- one odometer reading for the whole invoice
+  -- One odometer reading for the whole invoice: a whole number of km. numeric + check, so a decimal is refused, never rounded.
+  service_km numeric not null check (service_km >= 0 and service_km <= 99999999 and service_km = trunc(service_km)),
   tax_type text not null check (tax_type in ('CGST_SGST', 'IGST')),
-  tax_rate numeric(5, 2) not null check (tax_rate >= 0 and tax_rate <= 100),
+  tax_rate numeric not null check (tax_rate >= 0 and tax_rate <= 100 and tax_rate = round(tax_rate, 2)), -- at most 2 decimals: refused, never rounded
   base_amount numeric(14, 2) not null check (base_amount >= 0 and base_amount <= 9999999999.99), -- = Σ item prices
   cgst numeric(14, 2) generated always as (case when tax_type = 'CGST_SGST' then round(round(base_amount * tax_rate / 100, 2) / 2, 2) else 0 end) stored,
   sgst numeric(14, 2) generated always as (case when tax_type = 'CGST_SGST' then round(base_amount * tax_rate / 100, 2) - round(round(base_amount * tax_rate / 100, 2) / 2, 2) else 0 end) stored,
@@ -131,7 +147,7 @@ create index maintenance_invoices_duplicate_idx on ops.maintenance_invoices (sup
 
 create table ops.maintenance_invoice_items (
   id text primary key default private.new_id('mni'),
-  invoice_id text not null references ops.maintenance_invoices (id) on delete cascade, -- permanent deletion (Owner / Dev) takes its items
+  invoice_id text not null references ops.maintenance_invoices (id) on delete cascade, -- permanent deletion of the invoice takes its items
   line_no int not null check (line_no >= 0),
   item_kind text not null default 'ITEM' check (item_kind = 'ITEM'),
   item_id text not null,
@@ -147,7 +163,7 @@ create index maintenance_invoice_items_item_idx on ops.maintenance_invoice_items
 /* ------------------------------------------------------------------ attachments (metadata only) and the file-cleanup queue */
 
 create table ops.maintenance_attachments (
-  id text primary key default private.new_id('mna'),
+  id text primary key default private.new_id('mna') check (id ~ '^[A-Za-z0-9_-]{1,64}$'), -- part of the Storage path
   invoice_id text not null references ops.maintenance_invoices (id) on delete cascade, -- permanent deletion queues the file (trigger)
   file_ext text not null check (file_ext in ('jpg', 'png', 'pdf')),
   mime_type text not null check (mime_type in ('image/jpeg', 'image/png', 'application/pdf')),
@@ -316,7 +332,10 @@ create constraint trigger maintenance_invoice_items_lines after insert or update
 
 -- The company is the vehicle's customer on the invoice date (at most one assignment covers a date: no overlap), or Office
 -- when none does or the covering one has no customer. Checked when the invoice is made and whenever its date, vehicle or
--- company changes — not on archive / restore (history never moves).
+-- company changes — not on archive / restore (history never moves). Exactly the app's rule (api periodsOf): a vehicle
+-- WITH assignment rows is resolved from them alone; a vehicle with NONE is resolved by the app from the vehicle record and
+-- its fuel entries (inferAssignments), which the database can't repeat — so it isn't checked here (review, 3 Dec 2026).
+-- scripts/production-readonly/37-maintenance-assignment-diagnostic.sql lists those vehicles.
 create function private.maintenance_invoice_company() returns trigger
 language plpgsql security definer set search_path = '' as $$
 declare
@@ -330,6 +349,9 @@ begin
   select * into r from ops.maintenance_invoices where id = new.id;
   if not found then
     return null;
+  end if;
+  if not exists (select 1 from core.vehicle_assignments va where va.vehicle_id = r.vehicle_id) then
+    return null; -- no assignment history: resolved by the app (inferAssignments), as for every other module
   end if;
   select va.customer_id into owner_customer from core.vehicle_assignments va
   where va.vehicle_id = r.vehicle_id and va.start_date <= r.date and (va.end_date is null or va.end_date >= r.date)
@@ -422,6 +444,16 @@ create constraint trigger maintenance_invoice_items_edit_delete after delete on 
 
 /* ------------------------------------------------------------------ attachments: limit, life cycle, audit, cleanup queue */
 
+-- Can the CURRENT role (inside a security-definer function: its owner) see storage.objects as it really is? It needs
+-- SELECT on the Storage tables and row level security out of the way (superuser or BYPASSRLS) — without both, a file that
+-- exists would look absent. Every function that decides from storage.objects asks this first (not security definer, on
+-- purpose: it must judge the caller's role).
+create function private.maintenance_storage_readable() returns boolean
+language sql stable set search_path = '' as $$
+  select coalesce((select r.rolsuper or r.rolbypassrls from pg_catalog.pg_roles r where r.rolname = current_user), false)
+     and has_table_privilege(current_user, 'storage.objects', 'SELECT') and has_table_privilege(current_user, 'storage.buckets', 'SELECT')
+$$;
+
 -- Insert: an active invoice, at most 10 live (PENDING + STORED) — the invoice row is locked first, so two uploads at
 -- once can't pass the limit. Always starts PENDING, now. Update: only the status moves, PENDING → STORED (the object is in
 -- the bucket with this size and type, within 24 h) or PENDING → EXPIRED (after 24 h). Delete: not while archived.
@@ -468,6 +500,9 @@ begin
     end if;
     if old.created_at <= clock_timestamp() - interval '24 hours' then
       raise exception 'This upload was not completed within 24 hours. Add the file again.' using errcode = 'check_violation';
+    end if;
+    if not private.maintenance_storage_readable() then
+      raise exception 'The upload can''t be verified: the database can''t read Supabase Storage. Nothing was changed.' using errcode = 'insufficient_privilege';
     end if;
     select o.metadata into meta from storage.objects o where o.bucket_id = 'maintenance-bills' and o.name = new.storage_path;
     if not found then
@@ -569,7 +604,7 @@ create trigger maintenance_purges_guard before update or delete on ops.maintenan
 revoke all on function private.maintenance_invoice_guard(), private.maintenance_item_guard(), private.maintenance_invoice_lines(),
   private.maintenance_invoice_company(), private.maintenance_edit_reason(), private.maintenance_item_delete_guard(),
   private.maintenance_attachment_guard(), private.maintenance_attachment_audit(), private.maintenance_attachment_enqueue(),
-  private.maintenance_purge_guard()
+  private.maintenance_purge_guard(), private.maintenance_storage_readable()
 from public, anon, authenticated;
 
 /* ------------------------------------------------------------------ audit: no change without its event */
@@ -613,6 +648,10 @@ end $$;
 -- a Maintenance event.
 create policy "Maintenance events: Maintenance access only" on audit.events as restrictive for select to authenticated
   using (module <> 'Maintenance' or (select private.can('maintenance', 'view')));
+-- …and written only by roles that may change Maintenance (review, 3 Dec 2026: no forged history). A deletion event also
+-- needs `delete` (the existing "Write own audit events" rule); SYSTEM events come only from the functions / the SQL Editor.
+create policy "Maintenance events: written with Maintenance access only" on audit.events as restrictive for insert to authenticated
+  with check (module <> 'Maintenance' or (select private.can('maintenance', 'create')) or (select private.can('maintenance', 'edit')));
 
 -- The 20-second change polling (security definer, so it doesn't see that rule): the CURRENT function, unchanged inside,
 -- filtered so it names Maintenance only to those roles. 14-rollback-maintenance.sql unwraps it to its exact text.
@@ -679,7 +718,7 @@ create policy "Delete maintenance attachments" on ops.maintenance_attachments fo
   using ((select private.can('maintenance', 'delete'))
          and exists (select 1 from ops.maintenance_invoices i where i.id = invoice_id and private.month_open(i.date)));
 
--- The cleanup queue: read by those who may delete files (the Owner and Dev).
+-- The cleanup queue: read by those who may delete Maintenance files (`delete`: Dev only today).
 create policy "Read maintenance file cleanup" on ops.maintenance_storage_purges for select to authenticated
   using ((select private.can('maintenance', 'delete')));
 

@@ -10,11 +10,11 @@
 --
 -- What it does, in one transaction (all or nothing):
 --   1. drops the three Storage rules on storage.objects and the six functions of 20261202000200;
---   2. drops the five Maintenance tables (their triggers, policies, indexes and grants go with them) and the ten trigger
+--   2. drops the five Maintenance tables (their triggers, policies, indexes and grants go with them) and the eleven
 --      functions of 20261202000100;
 --   3. deletes any `maintenance` permission row (none while Maintenance is Dev only);
 --   4. rebuilds private.module_resource from its current text WITHOUT the Maintenance line (every other mapping kept and
---      verified), drops the restrictive "Maintenance events" read rule on audit.events, and unwraps
+--      verified), drops the two restrictive "Maintenance events" rules (read, write) on audit.events, and unwraps
 --      private.changed_modules back to its exact previous text.
 -- It does NOT delete the (empty) bucket row: Supabase refuses SQL deletes from storage tables. Delete bucket
 -- maintenance-bills afterwards in Dashboard → Storage (or the Storage API); 35-maintenance-preflight.sql then reports
@@ -31,6 +31,12 @@ begin
   if exists (select 1 from ops.maintenance_masters) or exists (select 1 from ops.maintenance_invoices) or exists (select 1 from ops.maintenance_invoice_items)
      or exists (select 1 from ops.maintenance_attachments) or exists (select 1 from ops.maintenance_storage_purges) then
     raise exception 'Maintenance rollback stopped: Maintenance holds data (or its file-cleanup queue has rows). A rollback with data needs the owner''s approval and a backup first. Nothing was changed.';
+  end if;
+  -- "The bucket is empty" is believed only from a full view of Storage (review, 3 Dec 2026): the role running this must
+  -- read storage.objects past its row level security, or files could look absent.
+  if not coalesce((select r.rolsuper or r.rolbypassrls from pg_roles r where r.rolname = current_user), false)
+     or not has_table_privilege(current_user, 'storage.objects', 'SELECT') or not has_table_privilege(current_user, 'storage.buckets', 'SELECT') then
+    raise exception 'Maintenance rollback stopped: the role running it (%) can''t read storage.objects past its row level security, so it can''t prove bucket maintenance-bills is empty. Nothing was changed.', current_user;
   end if;
   if exists (select 1 from storage.objects where bucket_id = 'maintenance-bills') then
     raise exception 'Maintenance rollback stopped: bucket maintenance-bills still holds % file(s). Nothing was changed.',
@@ -69,12 +75,14 @@ drop function private.maintenance_attachment_guard();
 drop function private.maintenance_attachment_audit();
 drop function private.maintenance_attachment_enqueue();
 drop function private.maintenance_purge_guard();
+drop function private.maintenance_storage_readable();
 
 /* 3. permission rows */
 delete from core.role_permissions where permission like 'maintenance%';
 
 /* 4a. the audit read rule and the change polling, back to before */
 drop policy "Maintenance events: Maintenance access only" on audit.events;
+drop policy "Maintenance events: written with Maintenance access only" on audit.events;
 do $$
 declare
   src text := (select prosrc from pg_proc where oid = 'private.changed_modules(timestamp with time zone)'::regprocedure);
