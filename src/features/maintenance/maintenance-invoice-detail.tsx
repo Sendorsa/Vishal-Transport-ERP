@@ -3,7 +3,7 @@
 import { useState } from "react"
 import Link from "next/link"
 import { useRouter } from "next/navigation"
-import { Archive, ArchiveRestore, ChevronLeft, ChevronRight, Download, ExternalLink, FileText, Pencil, Printer, Trash2, Wrench } from "lucide-react"
+import { Download, ExternalLink, FileText, ImageIcon, Lock, Pencil, Printer, Trash2, Wrench } from "lucide-react"
 import { toast } from "sonner"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -11,44 +11,43 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { EmptyState, NoAccess, PageSkeleton } from "@/components/shared/misc"
 import { PageHeader } from "@/components/shared/page-header"
-import { DeleteDialog } from "@/components/shared/row-actions"
+import { DeleteDialog, monthLockedReason } from "@/components/shared/row-actions"
+import { monthLabel } from "@/domain/diesel"
 import { formatBytes, invoiceActions, OFFICE_LABEL, type MaintenanceAttachment } from "@/domain/maintenance"
-import { useCan } from "@/lib/app-state"
-import { formatDate, formatINR, formatNumber } from "@/lib/format"
-import { useMaintenanceActions, useMaintenanceData } from "./maintenance-data"
+import { canEditMonth } from "@/domain/month-lock"
+import { isSharedBackend } from "@/lib/api/client"
+import { maintenanceFileUrl, useRemoveMaintenanceFile } from "@/lib/api/hooks"
+import { useCan, useRole } from "@/lib/app-state"
+import { formatDate, formatINR, formatNumber, todayISO } from "@/lib/format"
+import { useMaintenanceData } from "./maintenance-data"
+import { DeleteMaintenanceInvoiceDialog } from "./maintenance-delete-dialog"
 import { MaintenanceInvoiceDialog } from "./maintenance-invoice-form"
-import { PrototypeBadge } from "./maintenance-register"
-import { ArchiveMaintenanceInvoiceDialog, DeleteMaintenanceInvoiceDialog, RestoreMaintenanceInvoiceDialog } from "./maintenance-status-dialogs"
-import { SAMPLE_PDF, samplePdfUrl } from "./prototype-store"
 
-/** A file's address: the prototype's local object URL (or the sample PDF). The real module: a private 5-minute link. */
-const urlOf = (a: MaintenanceAttachment) => (a.url === SAMPLE_PDF ? samplePdfUrl() : a.url)
+const kindOf = (a: MaintenanceAttachment) => (a.mimeType === "application/pdf" ? "PDF" : a.mimeType === "image/png" ? "PNG" : "JPG")
 
-/** One maintenance invoice, print-friendly (the Tyre invoice page's layout), with its attachments. */
+/** One maintenance bill, print-friendly (the Tyre invoice page's layout), with its bill files. */
 export function MaintenanceInvoiceDetail({ id, fromSheet }: { id: string; fromSheet: boolean }) {
   const can = useCan()
+  const [role] = useRole()
   const router = useRouter()
   const d = useMaintenanceData()
-  const act = useMaintenanceActions()
+  const removeFile = useRemoveMaintenanceFile()
   const [editing, setEditing] = useState(false)
   const [deleting, setDeleting] = useState(false)
-  const [archiving, setArchiving] = useState(false)
-  const [restoring, setRestoring] = useState(false)
-  const [viewing, setViewing] = useState<number | null>(null)
+  const [viewing, setViewing] = useState<{ file: MaintenanceAttachment; url: string } | null>(null)
   const [removing, setRemoving] = useState<MaintenanceAttachment | null>(null)
 
   if (!can("maintenance")) return <NoAccess what="Maintenance" />
   if (!d.ready) return <PageSkeleton />
   const v = d.views.find((x) => x.id === id)
-  // An archived invoice is found under Maintenance → Archived (it's in no Monthly Sheet).
-  const back = v?.status === "ARCHIVED" ? "/maintenance?view=archived" : fromSheet ? "/maintenance/monthly-sheet" : "/maintenance"
-  const backLabel = v?.status === "ARCHIVED" ? "Archived invoices" : fromSheet ? "Monthly Sheet" : "Maintenance"
+  const back = fromSheet ? "/maintenance/monthly-sheet" : "/maintenance"
+  const backLabel = fromSheet ? "Monthly Sheet" : "Maintenance"
   if (!v)
     return (
       <EmptyState
         icon={Wrench}
-        title="Invoice not found"
-        description="It may have been deleted — or it was added in the prototype before the page was reloaded (prototype data lives in this tab only)."
+        title="Bill not found"
+        description="It may have been deleted."
         action={
           <Button asChild variant="outline">
             <Link href={back}>Back to {backLabel}</Link>
@@ -58,18 +57,24 @@ export function MaintenanceInvoiceDetail({ id, fromSheet }: { id: string; fromSh
     )
 
   const t = v.totals
-  const may = invoiceActions(v, (a) => can("maintenance", a))
+  const may = invoiceActions((a) => can("maintenance", a))
+  const open = canEditMonth(role, v.date.slice(0, 7), todayISO(), d.locks)
+  const locked = (may.edit || may.delete) && !open ? monthLockedReason(monthLabel(v.date.slice(0, 7))) : null
   const half = v.taxRate / 2
-  const images = v.attachments.filter((a) => a.mimeType !== "application/pdf")
-  const open = (a: MaintenanceAttachment) => {
-    if (a.mimeType === "application/pdf") window.open(urlOf(a), "_blank", "noopener")
-    else setViewing(images.findIndex((x) => x.id === a.id))
+  const show = async (a: MaintenanceAttachment, download = false) => {
+    try {
+      const url = await maintenanceFileUrl(a.storagePath, download ? a.fileName : undefined)
+      if (download || a.mimeType === "application/pdf") window.open(url, "_blank", "noopener")
+      else setViewing({ file: a, url })
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : String(e))
+    }
   }
   const head: [string, React.ReactNode][] = [
     ["Invoice number", v.invoiceNo],
     ["Invoice date", formatDate(v.date)],
     ["Supplier / Workshop", v.supplierNow ? `${v.supplierName} (now “${v.supplierNow}”)` : v.supplierName],
-    ["Vehicle", `${v.regNo}`],
+    ["Vehicle", v.regNo],
     ["Vehicle type", v.vehicleType || "—"],
     ["Company", v.office ? OFFICE_LABEL : v.company],
     ["Service KM", `${formatNumber(v.serviceKm)} km`],
@@ -84,55 +89,32 @@ export function MaintenanceInvoiceDetail({ id, fromSheet }: { id: string; fromSh
         backLabel={backLabel}
         title={`Invoice ${v.invoiceNo}`}
         description={`${v.supplierName} · ${v.regNo} · ${formatDate(v.date)}`}
-        meta={
-          <>
-            {v.status === "ARCHIVED" && (
-              <Badge variant="outline" className="gap-1 font-normal">
-                <Archive className="size-3" /> Archived
-              </Badge>
-            )}
-            <PrototypeBadge />
-          </>
-        }
         actions={
           <>
             <Button variant="outline" onClick={() => window.print()}>
               <Printer /> Print
             </Button>
-            {may.restore && (
-              <Button onClick={() => setRestoring(true)}>
-                <ArchiveRestore /> Restore
-              </Button>
-            )}
-            {may.edit && (
-              <Button variant="outline" onClick={() => setEditing(true)}>
-                <Pencil /> Edit
-              </Button>
-            )}
-            {may.archive && (
-              <Button variant="outline" onClick={() => setArchiving(true)} title="Out of the register and every total — kept, restorable">
-                <Archive /> Archive
-              </Button>
-            )}
-            {may.delete && (
-              <Button variant="outline" className="hover:bg-destructive/10 hover:text-destructive" onClick={() => setDeleting(true)} title="Permanent — can't be undone (Owner / Dev)">
-                <Trash2 /> Delete permanently
-              </Button>
+            {locked ? (
+              <span className="inline-flex items-center gap-1.5 text-sm text-muted-foreground" title={locked}>
+                <Lock className="size-4" /> {locked}
+              </span>
+            ) : (
+              <>
+                {may.edit && (
+                  <Button variant="outline" onClick={() => setEditing(true)}>
+                    <Pencil /> Edit
+                  </Button>
+                )}
+                {may.delete && (
+                  <Button variant="outline" className="hover:bg-destructive/10 hover:text-destructive" onClick={() => setDeleting(true)} title="Permanent — can't be undone (Owner / Dev)">
+                    <Trash2 /> Delete
+                  </Button>
+                )}
+              </>
             )}
           </>
         }
       />
-
-      {v.status === "ARCHIVED" && (
-        <p className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-md border border-amber-300/70 bg-amber-50 px-3 py-2 text-sm text-amber-900 print:hidden dark:bg-amber-950/40 dark:text-amber-200">
-          <Archive className="size-4 shrink-0" />
-          <span>
-            Archived{v.archivedAt ? ` on ${formatDate(v.archivedAt.slice(0, 10))}` : ""}
-            {v.archiveReason ? ` — “${v.archiveReason}”` : ""}. It is out of the register, the Monthly Sheet and every total; its items, amounts and attachments are kept unchanged.
-            {may.restore ? " Restore it to bring it back." : ""}
-          </span>
-        </p>
-      )}
 
       <Card className="print-area overflow-x-auto">
         <CardContent className="min-w-[680px] space-y-6 p-6 md:p-8">
@@ -213,32 +195,36 @@ export function MaintenanceInvoiceDetail({ id, fromSheet }: { id: string; fromSh
         </CardHeader>
         <CardContent>
           {v.attachments.length === 0 ? (
-            <p className="text-sm text-muted-foreground">No bill attached. Add photos or PDFs with Edit.</p>
+            <p className="text-sm text-muted-foreground">{isSharedBackend ? "No bill attached. Add photos or PDFs with Edit." : "No bill attached. Bill files are kept in the shared database's file storage — not in this browser-only workspace."}</p>
           ) : (
             <ul className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
               {v.attachments.map((a) => {
-                const pdf = a.mimeType === "application/pdf"
+                const stored = a.status === "STORED"
                 return (
                   <li key={a.id} className="flex items-center gap-3 rounded-lg border p-2">
-                    <button type="button" onClick={() => open(a)} className="flex size-16 shrink-0 items-center justify-center overflow-hidden rounded-md border bg-muted/40" aria-label={`${pdf ? "Open" : "View"} ${a.fileName}`}>
-                      {/* eslint-disable-next-line @next/next/no-img-element -- local previews (object / data URLs) */}
-                      {pdf ? <FileText className="size-7 text-muted-foreground" /> : <img src={urlOf(a)} alt={a.fileName} className="size-full object-cover" />}
-                    </button>
+                    <span className="flex size-12 shrink-0 items-center justify-center rounded-md border bg-muted/40">{a.mimeType === "application/pdf" ? <FileText className="size-6 text-muted-foreground" /> : <ImageIcon className="size-6 text-muted-foreground" />}</span>
                     <div className="min-w-0 flex-1">
                       <div className="truncate text-sm font-medium">{a.fileName}</div>
-                      <div className="text-xs text-muted-foreground">
-                        {pdf ? "PDF" : a.mimeType === "image/png" ? "PNG" : "JPG"} · {formatBytes(a.sizeBytes)}
+                      <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                        {kindOf(a)} · {formatBytes(a.sizeBytes)}
+                        {!stored && (
+                          <Badge variant="outline" className="h-4.5 px-1.5 text-[10px] font-normal" title="The upload didn't finish. It is removed automatically after 24 hours — add the file again.">
+                            Upload not finished
+                          </Badge>
+                        )}
                       </div>
                       <div className="mt-1 flex gap-1">
-                        <Button size="sm" variant="outline" className="h-7 px-2 text-xs" onClick={() => open(a)}>
-                          {pdf ? <ExternalLink className="size-3" /> : null} {pdf ? "Open" : "View"}
-                        </Button>
-                        <Button size="sm" variant="ghost" className="h-7 px-2 text-xs" asChild>
-                          <a href={urlOf(a)} download={a.fileName}>
-                            <Download className="size-3" /> Download
-                          </a>
-                        </Button>
-                        {may.removeAttachment && (
+                        {stored && (
+                          <>
+                            <Button size="sm" variant="outline" className="h-7 px-2 text-xs" onClick={() => void show(a)}>
+                              {a.mimeType === "application/pdf" && <ExternalLink className="size-3" />} {a.mimeType === "application/pdf" ? "Open" : "View"}
+                            </Button>
+                            <Button size="sm" variant="ghost" className="h-7 px-2 text-xs" onClick={() => void show(a, true)}>
+                              <Download className="size-3" /> Download
+                            </Button>
+                          </>
+                        )}
+                        {may.removeAttachment && open && (
                           <Button size="sm" variant="ghost" className="h-7 px-2 text-xs hover:bg-destructive/10 hover:text-destructive" onClick={() => setRemoving(a)}>
                             <Trash2 className="size-3" /> Remove
                           </Button>
@@ -250,51 +236,40 @@ export function MaintenanceInvoiceDetail({ id, fromSheet }: { id: string; fromSh
               })}
             </ul>
           )}
-          <p className="mt-3 text-xs text-muted-foreground">
-            Prototype: files open from this browser only. In the live module they are stored privately and open through a link that expires after 5 minutes; removing one (Owner / Dev, with a reason) deletes it permanently.
-          </p>
+          <p className="mt-3 text-xs text-muted-foreground">Files are stored privately and open through a link that expires after 5 minutes. Removing one (Owner / Dev, with a reason) deletes it permanently.</p>
         </CardContent>
       </Card>
 
-      {viewing !== null && images[viewing] && (
+      {viewing && (
         <Dialog open onOpenChange={(o) => !o && setViewing(null)}>
           <DialogContent className="sm:max-w-3xl">
             <DialogHeader>
-              <DialogTitle className="truncate">{images[viewing].fileName}</DialogTitle>
+              <DialogTitle className="truncate">{viewing.file.fileName}</DialogTitle>
               <DialogDescription>
-                {viewing + 1} of {images.length} · {formatBytes(images[viewing].sizeBytes)}
+                {kindOf(viewing.file)} · {formatBytes(viewing.file.sizeBytes)}
               </DialogDescription>
             </DialogHeader>
             <div className="flex max-h-[70vh] items-center justify-center overflow-auto rounded-md bg-muted/40">
-              {/* eslint-disable-next-line @next/next/no-img-element -- local preview */}
-              <img src={urlOf(images[viewing])} alt={images[viewing].fileName} className="max-h-[70vh] w-auto object-contain" />
+              {/* eslint-disable-next-line @next/next/no-img-element -- a private, short-lived Storage link */}
+              <img src={viewing.url} alt={viewing.file.fileName} className="max-h-[70vh] w-auto object-contain" />
             </div>
-            {images.length > 1 && (
-              <div className="flex justify-between">
-                <Button variant="outline" size="sm" onClick={() => setViewing((viewing - 1 + images.length) % images.length)}>
-                  <ChevronLeft /> Previous
-                </Button>
-                <Button variant="outline" size="sm" onClick={() => setViewing((viewing + 1) % images.length)}>
-                  Next <ChevronRight />
-                </Button>
-              </div>
-            )}
           </DialogContent>
         </Dialog>
       )}
       {removing && (
         <DeleteDialog
-          title="Remove this attachment?"
+          title="Remove this file?"
           record={`${removing.fileName} · ${formatBytes(removing.sizeBytes)} · invoice ${v.invoiceNo}`}
-          impact="The file is removed from the invoice and permanently deleted (Owner / Dev only in the live module). Prototype: removed from the demo data only."
-          submitLabel="Remove attachment"
+          impact="The file is removed from the bill and deleted permanently. The audit log keeps who removed it, when and why."
+          submitLabel="Remove file"
+          pending={removeFile.isPending}
           onConfirm={async (reason) => {
             try {
-              act.removeAttachment(v.id, removing.id, reason)
-              toast.success("Attachment removed (prototype demo data)")
+              await removeFile.mutateAsync({ invoiceId: v.id, attachmentId: removing.id, reason })
+              toast.success("File removed")
               setRemoving(null)
-            } catch (e) {
-              toast.error(e instanceof Error ? e.message : String(e))
+            } catch {
+              // the hook shows the error
             }
           }}
           onClose={() => setRemoving(null)}
@@ -302,8 +277,6 @@ export function MaintenanceInvoiceDetail({ id, fromSheet }: { id: string; fromSh
       )}
       {editing && <MaintenanceInvoiceDialog invoice={v} onClose={() => setEditing(false)} />}
       {deleting && <DeleteMaintenanceInvoiceDialog invoice={v} onDeleted={() => router.push(back)} onClose={() => setDeleting(false)} />}
-      {archiving && <ArchiveMaintenanceInvoiceDialog invoice={v} onClose={() => setArchiving(false)} />}
-      {restoring && <RestoreMaintenanceInvoiceDialog invoice={v} onClose={() => setRestoring(false)} />}
     </div>
   )
 }

@@ -1,9 +1,8 @@
 "use client"
 
-import { useMemo, useState } from "react"
+import { useEffect, useMemo, useState } from "react"
 import Link from "next/link"
-import { Archive, ArchiveRestore, CalendarDays, FlaskConical, IndianRupee, ListFilter, Paperclip, Percent, Plus, Receipt, RotateCcw, Settings2, Trash2, Wrench, X } from "lucide-react"
-import { toast } from "sonner"
+import { CalendarDays, IndianRupee, ListFilter, Paperclip, Percent, Plus, Receipt, Settings2, Wrench, X } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -11,19 +10,19 @@ import { DataTable } from "@/components/shared/data-table"
 import { ALL, FilterSelect, SearchBar } from "@/components/shared/filter-bar"
 import { EmptyState, NoAccess, PageSkeleton } from "@/components/shared/misc"
 import { PageHeader } from "@/components/shared/page-header"
-import { RowActions } from "@/components/shared/row-actions"
-import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip"
+import { RowActions, monthLockedReason } from "@/components/shared/row-actions"
 import { StatsCard } from "@/components/shared/stats-card"
 import { monthLabel } from "@/domain/diesel"
-import { archivedInvoices, invoiceActions, monthInvoices, NO_FILTERS, OFFICE_LABEL, sumTotals, type MaintenanceFilters, type MaintenanceView } from "@/domain/maintenance"
-import { useCan, useCurrentMonth } from "@/lib/app-state"
-import { formatDate, formatINR, formatNumber } from "@/lib/format"
+import { invoiceActions, monthInvoices, NO_FILTERS, OFFICE_LABEL, sumTotals, type MaintenanceFilters, type MaintenanceView } from "@/domain/maintenance"
+import { canEditMonth } from "@/domain/month-lock"
+import { cleanupMaintenanceFiles } from "@/lib/api/hooks"
+import { useCan, useCurrentMonth, useRole } from "@/lib/app-state"
+import { formatDate, formatINR, formatNumber, todayISO } from "@/lib/format"
 import { cn } from "@/lib/utils"
-import { maintenanceFilterOptions, useMaintenanceActions, useMaintenanceData } from "./maintenance-data"
+import { maintenanceFilterOptions, useMaintenanceData } from "./maintenance-data"
+import { DeleteMaintenanceInvoiceDialog } from "./maintenance-delete-dialog"
 import { MaintenanceInvoiceDialog } from "./maintenance-invoice-form"
 import { MaintenanceListsDialog } from "./maintenance-lists"
-import { ArchiveMaintenanceInvoiceDialog, DeleteMaintenanceInvoiceDialog, RestoreMaintenanceInvoiceDialog } from "./maintenance-status-dialogs"
 
 const FILTERS_KEY = "vt:ui:maintenanceFilters" // this tab only: the filters survive opening an invoice and coming back
 
@@ -36,32 +35,28 @@ function loadFilters(): MaintenanceFilters {
   }
 }
 
-/** GUI prototype (owner, 2 Dec 2026): Dev only until the owner approves the screens; the data is demonstration data. */
-export const PrototypeBadge = () => (
-  <Badge variant="outline" className="gap-1 border-amber-400/70 bg-amber-50 text-amber-900 dark:bg-amber-950/40 dark:text-amber-200">
-    <FlaskConical className="size-3" /> Prototype · demo data
-  </Badge>
-)
-
 /**
- * Vehicle Service → Maintenance: the current month's maintenance invoices (one row per workshop bill), modelled on the Tyre
- * register — cards, search, filters, More filters, Add Invoice, Monthly Sheet, Lists. Earlier months: Monthly Sheet.
- * Archived (owner, 2 Dec 2026): every archived invoice, any month, out of every total — Restore (edit) or, for the Owner
- * and Dev, Delete permanently.
+ * Vehicle Service → Maintenance: the current month's maintenance bills (one row per workshop invoice), modelled on the
+ * Tyre register — cards, search, filters, More filters, Add Invoice, Monthly Sheet, Lists. Earlier months: Monthly Sheet.
+ * Bills are created, viewed, edited and deleted — never archived (owner, 4 Dec 2026). View / add / edit: Dev, the Owner,
+ * the Employee and EMP 1; delete: the Owner and Dev.
  */
-export function MaintenanceRegister({ initialView = "active" }: { initialView?: "active" | "archived" }) {
-  const can = useCan() // the same audience as Tyre: view / add / edit for Dev, the Owner, the Employee and EMP 1; delete Owner / Dev
+export function MaintenanceRegister() {
+  const can = useCan()
+  const [role] = useRole()
   const d = useMaintenanceData()
-  const act = useMaintenanceActions()
   const [f, setF] = useState<MaintenanceFilters>(loadFilters)
   const [more, setMore] = useState(false)
   const [lists, setLists] = useState(false)
   const [editor, setEditor] = useState<{ invoice?: MaintenanceView } | null>(null)
   const [deleting, setDeleting] = useState<MaintenanceView | null>(null)
-  const [archiving, setArchiving] = useState<MaintenanceView | null>(null)
-  const [restoring, setRestoring] = useState<MaintenanceView | null>(null)
-  const [view, setView] = useState<"active" | "archived">(initialView)
   const month = useCurrentMonth()
+  const today = todayISO()
+  const mayDelete = can("maintenance", "delete")
+  // The Owner / Dev: files left by deleted bills or unfinished uploads leave Storage (a pass that failed is retried here).
+  useEffect(() => {
+    if (mayDelete) void cleanupMaintenanceFiles().catch(() => null)
+  }, [mayDelete])
 
   const update = (patch: Partial<MaintenanceFilters>) =>
     setF((s) => {
@@ -76,9 +71,7 @@ export function MaintenanceRegister({ initialView = "active" }: { initialView?: 
   const set = (k: keyof MaintenanceFilters) => (v: string) => update({ [k]: v === ALL ? "" : v })
 
   const shown = useMemo(() => monthInvoices(d.views, month, f).sort((a, b) => b.date.localeCompare(a.date) || b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id)), [d.views, f, month])
-  const monthCount = useMemo(() => d.views.filter((v) => v.status !== "ARCHIVED" && v.date.startsWith(month)).length, [d.views, month])
-  const archived = useMemo(() => archivedInvoices(d.views, f), [d.views, f])
-  const archivedCount = useMemo(() => d.views.filter((v) => v.status === "ARCHIVED").length, [d.views])
+  const monthCount = useMemo(() => d.views.filter((v) => v.date.startsWith(month)).length, [d.views, month])
   const totals = useMemo(() => sumTotals(shown.map((v) => v.totals)), [shown])
   const office = useMemo(() => sumTotals(shown.filter((v) => v.office).map((v) => v.totals)).total, [shown])
   const itemCount = shown.reduce((t, v) => t + v.items.length, 0)
@@ -102,26 +95,17 @@ export function MaintenanceRegister({ initialView = "active" }: { initialView?: 
   if (!can("maintenance")) return <NoAccess what="Maintenance" />
   const mayCreate = can("maintenance", "create")
   const mayEdit = can("maintenance", "edit")
-  const actionsOf = (v: MaintenanceView) => invoiceActions(v, (a) => can("maintenance", a))
+  const may = invoiceActions((a) => can("maintenance", a))
+  const open = (v: MaintenanceView) => canEditMonth(role, v.date.slice(0, 7), today, d.locks)
   if (!d.ready) return <PageSkeleton />
-  const inArchive = view === "archived"
-  const rows = inArchive ? archived : shown
+  const rows = shown
 
   return (
     <div className="space-y-5">
       <PageHeader
         title="Maintenance"
-        meta={
-          <>
-            <Badge variant="secondary">Current month · {monthLabel(month)}</Badge>
-            <PrototypeBadge />
-          </>
-        }
-        description={
-          inArchive
-            ? "Archived invoices, any month — out of the register, the Monthly Sheet and every total. Nothing is deleted: restore one to bring it back."
-            : "This month's maintenance and repair bills — one row per workshop invoice. Earlier months: Monthly Sheet."
-        }
+        meta={<Badge variant="secondary">Current month · {monthLabel(month)}</Badge>}
+        description="This month's maintenance and repair bills — one row per workshop invoice. Earlier months: Monthly Sheet."
         actions={
           <>
             <Button variant="outline" asChild>
@@ -143,32 +127,6 @@ export function MaintenanceRegister({ initialView = "active" }: { initialView?: 
         }
       />
 
-      <p className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-md border border-dashed bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
-        <FlaskConical className="size-3.5 shrink-0" />
-        GUI prototype for review: invoices, lists and attachments here are demonstration data kept in this browser tab only — nothing is saved to the database or uploaded, and a reload returns to the sample data.
-        <Button
-          variant="ghost"
-          size="sm"
-          className="ml-auto h-6 px-2 text-xs"
-          onClick={() => {
-            act.reset()
-            toast.success("Sample data restored")
-          }}
-        >
-          <RotateCcw className="size-3" /> Reset sample data
-        </Button>
-      </p>
-
-      <Tabs value={view} onValueChange={(v) => setView(v as "active" | "archived")}>
-        <TabsList>
-          <TabsTrigger value="active">Active · {monthLabel(month)}</TabsTrigger>
-          <TabsTrigger value="archived">
-            <Archive className="size-3.5" /> Archived{archivedCount ? ` (${archivedCount})` : ""}
-          </TabsTrigger>
-        </TabsList>
-      </Tabs>
-
-      {!inArchive && (
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
         <StatsCard label="Invoices" value={shown.length} hint={chips.length ? `${monthLabel(month)} · matching the filters` : `${monthLabel(month)} (to date)`} icon={Receipt} />
         <StatsCard
@@ -182,7 +140,6 @@ export function MaintenanceRegister({ initialView = "active" }: { initialView?: 
         <StatsCard label="Tax" value={formatINR(totals.tax)} hint={`SGST ${formatINR(totals.sgst)} · CGST ${formatINR(totals.cgst)} · IGST ${formatINR(totals.igst)}`} icon={Percent} info="Σ the tax of the shown invoices, from each invoice's tax type and rate." />
         <StatsCard label="Maintenance Items" value={itemCount} hint={`item rows on ${monthLabel(month)}'s shown invoices`} icon={Wrench} />
       </div>
-      )}
 
       <section className="space-y-2">
         <div className="flex flex-col gap-2 md:flex-row md:flex-wrap md:items-center">
@@ -219,9 +176,7 @@ export function MaintenanceRegister({ initialView = "active" }: { initialView?: 
         )}
       </section>
 
-      {inArchive && archivedCount === 0 ? (
-        <EmptyState icon={Archive} title="No archived invoices" description="Archiving takes an invoice out of the register and every total without deleting it. Archived invoices are listed here, ready to restore." />
-      ) : !inArchive && monthCount === 0 ? (
+      {monthCount === 0 ? (
         <EmptyState
           icon={Wrench}
           title={`No maintenance invoices in ${monthLabel(month)} yet`}
@@ -245,13 +200,12 @@ export function MaintenanceRegister({ initialView = "active" }: { initialView?: 
         />
       ) : (
         <DataTable
-          key={view}
           data={rows}
           getRowId={(v) => v.id}
           rowHref={(v) => `/maintenance/${v.id}`}
           initialSort={{ id: "date", desc: true }}
-          showFooter={!inArchive}
-          emptyMessage={inArchive ? "No archived invoice matches the filters." : `No ${monthLabel(month)} invoice matches the filters.`}
+          showFooter
+          emptyMessage={`No ${monthLabel(month)} invoice matches the filters.`}
           mobileColumns={["vehicle", "company", "supplier", "total"]}
           cardsBelow="xl"
           columns={[
@@ -267,23 +221,6 @@ export function MaintenanceRegister({ initialView = "active" }: { initialView?: 
               ),
               footer: `${rows.length} invoice${rows.length === 1 ? "" : "s"}`,
             },
-            ...(inArchive
-              ? [
-                  {
-                    id: "archived",
-                    header: "Archived",
-                    sortValue: (v: MaintenanceView) => v.archivedAt ?? "",
-                    cell: (v: MaintenanceView) => (
-                      <div className="min-w-36 whitespace-normal">
-                        <Badge variant="outline" className="gap-1 font-normal">
-                          <Archive className="size-3" /> {v.archivedAt ? formatDate(v.archivedAt.slice(0, 10)) : "Archived"}
-                        </Badge>
-                        {v.archiveReason && <div className="mt-0.5 text-xs text-muted-foreground">{v.archiveReason}</div>}
-                      </div>
-                    ),
-                  },
-                ]
-              : []),
             {
               id: "vehicle",
               header: "Vehicle",
@@ -359,21 +296,15 @@ export function MaintenanceRegister({ initialView = "active" }: { initialView?: 
               id: "act",
               header: "",
               align: "right",
-              cell: (v) => {
-                const a = actionsOf(v)
-                return (
-                  <span className="inline-flex items-center gap-0.5 pointer-coarse:gap-2" onClick={(e) => e.stopPropagation()}>
-                    {a.restore && (
-                      <Button variant="outline" size="sm" className="h-7 px-2 text-xs" onClick={() => setRestoring(v)}>
-                        <ArchiveRestore className="size-3.5" /> Restore
-                      </Button>
-                    )}
-                    {a.archive && <IconAction label="Archive invoice — out of the register, kept, restorable" onClick={() => setArchiving(v)} icon={<Archive />} />}
-                    <RowActions onEdit={a.edit ? () => setEditor({ invoice: v }) : undefined} editLabel="Edit invoice" />
-                    {a.delete && <IconAction label="Delete permanently (Owner / Dev)" onClick={() => setDeleting(v)} icon={<Trash2 />} danger />}
-                  </span>
-                )
-              },
+              cell: (v) => (
+                <RowActions
+                  lockedReason={(may.edit || may.delete) && !open(v) ? monthLockedReason(monthLabel(v.date.slice(0, 7))) : null}
+                  onEdit={may.edit ? () => setEditor({ invoice: v }) : undefined}
+                  onDelete={may.delete ? () => setDeleting(v) : undefined}
+                  editLabel="Edit bill"
+                  deleteLabel="Delete bill (Owner / Dev)"
+                />
+              ),
             },
           ]}
         />
@@ -382,8 +313,6 @@ export function MaintenanceRegister({ initialView = "active" }: { initialView?: 
       {lists && <MaintenanceListsDialog onClose={() => setLists(false)} />}
       {editor && <MaintenanceInvoiceDialog key={editor.invoice?.id ?? "new"} invoice={editor.invoice} onClose={() => setEditor(null)} />}
       {deleting && <DeleteMaintenanceInvoiceDialog invoice={deleting} onDeleted={() => setDeleting(null)} onClose={() => setDeleting(null)} />}
-      {archiving && <ArchiveMaintenanceInvoiceDialog invoice={archiving} onClose={() => setArchiving(null)} />}
-      {restoring && <RestoreMaintenanceInvoiceDialog invoice={restoring} onClose={() => setRestoring(null)} />}
     </div>
   )
 }
@@ -393,19 +322,5 @@ export function OfficeBadge({ className }: { className?: string }) {
     <Badge variant="outline" className={cn("border-dashed font-normal text-muted-foreground", className)}>
       {OFFICE_LABEL}
     </Badge>
-  )
-}
-
-/** A row's icon action with its tooltip (the RowActions look), for Archive and Delete permanently. */
-function IconAction({ label, onClick, icon, danger }: { label: string; onClick: () => void; icon: React.ReactNode; danger?: boolean }) {
-  return (
-    <Tooltip>
-      <TooltipTrigger asChild>
-        <Button variant="ghost" size="icon-sm" aria-label={label} onClick={onClick} className={danger ? "hover:bg-destructive/10 hover:text-destructive" : undefined}>
-          {icon}
-        </Button>
-      </TooltipTrigger>
-      <TooltipContent>{label}</TooltipContent>
-    </Tooltip>
   )
 }

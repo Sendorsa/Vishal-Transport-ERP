@@ -19,6 +19,8 @@ import type {
   ExpenseCategory, FuelStation, IndustrialSupply, Invoice, MonthLock, Payment, ResolvedDocumentAlert, Settings, StatusPeriod, Tanker, TankerAdjustment, TankerLoad,
   TankerTransfer, Trip, Vehicle, VehicleAssignment, VehicleType,
 } from "@/lib/types"
+import type { MaintenanceAttachment, MaintenanceInvoice, MaintenanceLine, MaintenanceMaster } from "@/lib/types"
+import { attachmentExt, invoiceTotals as maintenanceTotals } from "@/domain/maintenance"
 import type { RequestIdentity } from "@/lib/request-scope"
 import { ConflictError } from "@/lib/versions"
 import { FIELD_LABEL } from "@/domain/audit"
@@ -462,6 +464,95 @@ const tyreInvoices: Spec<TyreInvoice> = {
   },
 }
 
+/* ------------------------------------------------------------------ Vehicle Service → Maintenance (owner, 2 / 4 Dec 2026) */
+
+/**
+ * Until migrations 20261202000100 / 0200 are applied, a database has no Maintenance tables: it reads as no Maintenance
+ * data, so the modules that read it in passing (a vehicle transfer's check, the business CSV export) keep working; a
+ * Maintenance write fails (the table is missing) and saves nothing.
+ */
+const maintenanceApplied = async (sql: Sql) => (await sql<{ t: string | null }>(`select to_regclass('ops.maintenance_invoices')::text as t`))[0].t !== null
+
+const maintenanceMasters: Spec<MaintenanceMaster> = {
+  table: "ops.maintenance_masters",
+  load: async (sql) => (!(await maintenanceApplied(sql)) ? [] : await rows(sql, "ops.maintenance_masters")).map((j) => ({ ...base(j), kind: j.kind as MaintenanceMaster["kind"], name: str(j.name), status: j.status as MaintenanceMaster["status"] })),
+  cols: (m) => ({ id: m.id, kind: m.kind, name: m.name, status: m.status }),
+}
+
+const maintenanceItemCols = (invoiceId: string, i: MaintenanceLine, lineNo: number) => ({ id: i.id, invoice_id: invoiceId, line_no: lineNo, item_id: i.itemId, item_name: i.itemName, price: i.price })
+// uploaded_by / uploaded_by_role, status, stored_at and the timestamps are set by the database (the verified session).
+const maintenanceFileCols = (invoiceId: string, a: MaintenanceAttachment) => ({ id: a.id, invoice_id: invoiceId, file_ext: attachmentExt(a.mimeType), mime_type: a.mimeType, storage_path: a.storagePath, file_name: a.fileName, size_bytes: a.sizeBytes })
+/**
+ * Maintenance bills with their item lines (ops.maintenance_invoice_items, in line order) and file records
+ * (ops.maintenance_attachments; expired uploads are never loaded). The base amount = Σ item prices (checked by the
+ * database at COMMIT); CGST, SGST, IGST and the total are generated there — never written. An edit changes only the
+ * lines that changed (a removed line is deleted inside the audited bill edit — maintenance_item_delete_guard). A file's
+ * own changes (added PENDING, confirmed STORED, removed) carry their own event and never touch the bill row.
+ */
+const maintenanceInvoices: Spec<MaintenanceInvoice> = {
+  table: "ops.maintenance_invoices",
+  async load(sql) {
+    if (!(await maintenanceApplied(sql))) return []
+    const byInvoice = <T,>(list: J[], map: (j: J) => T) => {
+      const m = new Map<string, T[]>()
+      for (const j of list) m.set(j.invoice_id as string, [...(m.get(j.invoice_id as string) ?? []), map(j)])
+      return m
+    }
+    const items = byInvoice(await rows(sql, "ops.maintenance_invoice_items", "invoice_id, line_no"), (j): MaintenanceLine => ({ id: j.id, itemId: j.item_id as string, itemName: str(j.item_name), price: num(j.price) }))
+    const files = byInvoice(
+      await rows(sql, "(select * from ops.maintenance_attachments where status <> 'EXPIRED')", "created_at, id"),
+      (j): MaintenanceAttachment => ({ id: j.id, fileName: str(j.file_name), mimeType: j.mime_type as MaintenanceAttachment["mimeType"], sizeBytes: num(j.size_bytes), storagePath: str(j.storage_path), status: j.status as MaintenanceAttachment["status"], createdAt: j.created_at })
+    )
+    return (await rows(sql, "ops.maintenance_invoices")).map((j) => ({
+      ...base(j), invoiceNo: str(j.invoice_no), date: j.date as string, vehicleId: j.vehicle_id as string, customerId: (j.customer_id as string) ?? null, office: j.office === true,
+      supplierId: j.supplier_id as string, supplierName: str(j.supplier_name), serviceKm: num(j.service_km), taxType: j.tax_type as MaintenanceInvoice["taxType"], taxRate: num(j.tax_rate),
+      items: items.get(j.id) ?? [], remarks: str(j.remarks), attachments: files.get(j.id) ?? [],
+    }))
+  },
+  cols: (x) => ({
+    id: x.id, invoice_no: x.invoiceNo, date: x.date, vehicle_id: x.vehicleId, customer_id: x.customerId, office: !!x.office, supplier_id: x.supplierId, supplier_name: x.supplierName,
+    service_km: x.serviceKm, tax_type: x.taxType, tax_rate: x.taxRate, base_amount: maintenanceTotals(x).base, remarks: x.remarks ?? "",
+  }),
+  async afterInsert(sql, x) {
+    for (const [n, i] of x.items.entries()) await insertRow(sql, "ops.maintenance_invoice_items", maintenanceItemCols(x.id, i, n))
+    for (const a of x.attachments) await insertRow(sql, "ops.maintenance_attachments", maintenanceFileCols(x.id, a))
+  },
+  async afterUpdate(sql, before, after) {
+    const old = new Map(before.items.map((i, n) => [i.id, JSON.stringify(maintenanceItemCols(before.id, i, n))]))
+    const linesChanged = JSON.stringify(before.items) !== JSON.stringify(after.items)
+    // Only the lines changed (no bill column, e.g. two prices swapped): touch the row — the version check, and updated_at.
+    if (linesChanged && JSON.stringify(maintenanceInvoices.cols!(before)) === JSON.stringify(maintenanceInvoices.cols!(after))) {
+      const done = await sql(`update ops.maintenance_invoices set updated_at = clock_timestamp() where id = $1 and updated_at = $2::timestamptz returning id`, [after.id, before.updatedAt])
+      if (!done.length) throw new ConflictError()
+    }
+    const keep = new Set(after.items.map((i) => i.id))
+    for (const i of before.items) if (!keep.has(i.id)) await sql(`delete from ops.maintenance_invoice_items where id = $1`, [i.id])
+    for (const [n, i] of after.items.entries()) {
+      const cols = maintenanceItemCols(after.id, i, n)
+      if (!old.has(i.id)) await insertRow(sql, "ops.maintenance_invoice_items", cols)
+      else if (old.get(i.id) !== JSON.stringify(cols)) {
+        const keys = Object.keys(cols).filter((k) => k !== "id")
+        await sql(`update ops.maintenance_invoice_items set ${keys.map((k, n) => `${k} = $${n + 2}`).join(", ")} where id = $1`, [i.id, ...keys.map((k) => (cols as Record<string, unknown>)[k])])
+      }
+    }
+    // Files: removed (a deletion — the Owner / Dev, its own DELETED event), confirmed (PENDING → STORED), added (PENDING).
+    const was = new Map(before.attachments.map((a) => [a.id, a]))
+    const now = new Set(after.attachments.map((a) => a.id))
+    for (const a of before.attachments) if (!now.has(a.id)) {
+      const done = await sql(`delete from ops.maintenance_attachments where id = $1 returning id`, [a.id])
+      if (!done.length) throw new Error("The database refused this change (your role or the month lock doesn't allow it). Nothing was saved.")
+    }
+    for (const a of after.attachments) {
+      const prev = was.get(a.id)
+      if (!prev) await insertRow(sql, "ops.maintenance_attachments", maintenanceFileCols(after.id, a))
+      else if (prev.status !== a.status) {
+        const done = await sql(`update ops.maintenance_attachments set status = $2 where id = $1 and status = 'PENDING' returning id`, [a.id, a.status])
+        if (!done.length) throw new Error("Only the account that uploaded this file can finish its upload. Nothing was saved.")
+      }
+    }
+  },
+}
+
 /**
  * Tyre supplier payments with their allocations (ops.tyre_payment_allocations, in the order made). An update edits the
  * payment's fields (17 Nov 2026: TDS, corrections) or changes allocations: appended (applying advance) or — an edit
@@ -732,13 +823,15 @@ const tankerDispenses: Spec<{ id: string; updatedAt: string; createdAt: string }
 export const SPECS: Record<CollectionKey, Spec<never>> = {
   customers, drivers, vehicles, vehicle_assignments: assignments, month_locks: monthLocks, fuel_stations: fuelStations, tankers,
   diesel_entries: diesel, tanker_loads: tankerLoads, tanker_transfers: tankerTransfers, tanker_adjustments: tankerAdjustments,
-  industrial_supplies: industrialSupplies, tyre_masters: tyreMasters, tyre_invoices: tyreInvoices, tyre_payments: tyrePayments, expenses: expenseEntries, brokers: expenseBrokers, broker_allocations: brokerAllocations, expense_month_locks: expenseMonthLocks, expense_import_batches: expenseImportBatches, adblue_vendors: adblueVendors, adblue_purchases: adbluePurchases, adblue_payments: adbluePayments, adblue_entries: adblueEntries, tanker_dispenses: tankerDispenses, invoices, trips, payments,
+  industrial_supplies: industrialSupplies, tyre_masters: tyreMasters, tyre_invoices: tyreInvoices, tyre_payments: tyrePayments, maintenance_masters: maintenanceMasters, maintenance_invoices: maintenanceInvoices, expenses: expenseEntries, brokers: expenseBrokers, broker_allocations: brokerAllocations, expense_month_locks: expenseMonthLocks, expense_import_batches: expenseImportBatches, adblue_vendors: adblueVendors, adblue_purchases: adbluePurchases, adblue_payments: adbluePayments, adblue_entries: adblueEntries, tanker_dispenses: tankerDispenses, invoices, trips, payments,
 } as unknown as Record<CollectionKey, Spec<never>>
 export const WRITE_ORDER: CollectionKey[] = ["customers", "drivers", "vehicles", "vehicle_assignments", "month_locks", "fuel_stations", "tankers", "diesel_entries", "tanker_loads", "tanker_transfers", "tanker_adjustments", "industrial_supplies", "adblue_vendors", "adblue_purchases", "adblue_entries", "adblue_payments", "tyre_masters", "tyre_invoices", "tyre_payments", "invoices", "trips", "payments", "tanker_dispenses",
   // Expense (Phase 2B) — appended, so no existing module's order changes; FK order: batch → broker → entry → lock.
   "expense_import_batches", "brokers", "expenses", "expense_month_locks",
   // Broker allocations (2 Dec 2026): after the entries they link (inserted after them, deleted before them).
-  "broker_allocations"]
+  "broker_allocations",
+  // Maintenance (4 Dec 2026): the lists before the bills that name them.
+  "maintenance_masters", "maintenance_invoices"]
 
 /** Applies one collection's changes: deletes (by the caller, in reverse FK order) are separate from upserts. */
 export async function applyUpserts(sql: Sql, key: CollectionKey, before: { id: string; updatedAt: string }[], after: { id: string; updatedAt: string }[], ctx: WriteCtx) {
@@ -783,7 +876,7 @@ export async function applyDeletes(sql: Sql, key: CollectionKey, before: { id: s
   const keep = new Set(after.map((r) => r.id))
   for (const r of before.filter((x) => !keep.has(x.id))) {
     if (!spec.table) continue
-    if (key === "customers" || key === "vehicles" || key === "drivers" || key === "fuel_stations" || key === "tankers" || key === "adblue_vendors" || key === "tyre_masters" || key === "invoices")
+    if (key === "customers" || key === "vehicles" || key === "drivers" || key === "fuel_stations" || key === "tankers" || key === "adblue_vendors" || key === "tyre_masters" || key === "maintenance_masters" || key === "invoices")
       throw new Error("Master records and invoices are never deleted — archive or cancel them.")
     if (key === "brokers" || key === "expense_month_locks" || key === "expense_import_batches")
       throw new Error("Brokers, locked Expense months and import batches are never deleted.")

@@ -171,6 +171,12 @@ async function main() {
   await ex("BROKER", { entryType: "CHARGE", broker: "Check Broker", billNo: "BB-2", description: "Bunk", amount: 300, date: "2026-11-06", settlement: "SPOT" }, { spot: { date: "2026-11-06", paymentMode: "UPI" } })
   await ex("BROKER", { entryType: "PAYMENT", broker: "Check Broker", paidAmount: 1000, amount: 0, paymentMode: "Cash", date: "2026-11-08", paymentDate: "2026-11-08" }, { allocate: "FIFO" })
 
+  // Maintenance (4 Dec 2026): a bill with two items and its lists.
+  const mSup = await api.maintenanceMasters.create({ kind: "SUPPLIER", name: "Check Auto Works" })
+  const mOil = await api.maintenanceMasters.create({ kind: "ITEM", name: "Engine oil change" })
+  const mPad = await api.maintenanceMasters.create({ kind: "ITEM", name: "Brake pads" })
+  const mBill = await api.maintenance.create({ invoiceNo: "MB-1", date: "2026-11-05", vehicleId: V.id, supplierId: mSup.id, serviceKm: 120000, taxType: "CGST_SGST", taxRate: 18, items: [{ itemId: mOil.id, price: 4500.05 }, { itemId: mPad.id, price: 3200 }], remarks: "" })
+
   // Month locks (Monthly Sheet Lock and an Expense month).
   await api.monthLocks.set("2026-09", "LOCKED")
   await api.expenseMonths.lock("FITNESS", "2026-10")
@@ -267,12 +273,20 @@ async function main() {
     ["finance/payments.csv", data.payments.length],
     ["finance/receipt-allocations.csv", sumOf(data.payments, (p) => p.allocations.length)],
     ["settings/month-locks.csv", data.monthLocks.length + data.expenseMonthLocks.length],
+    ["vehicle-service/maintenance-bills.csv", data.maintenanceInvoices.length],
+    ["vehicle-service/maintenance-bill-items.csv", sumOf(data.maintenanceInvoices, (x) => x.items.length)],
+    ["vehicle-service/maintenance-lists.csv", data.maintenanceMasters.length],
   ]
   for (const [file, n] of COUNTS) {
     assert.equal(rows(file).length, n, `${file}: one row per record`)
     assert.ok(n > 0, `${file}: the check covers it with data`)
   }
   assert.equal(data.expenses.length, 8, "every Expense record created")
+  assert.equal(rows("vehicle-service/maintenance-bill-files.csv").length, 0, "Maintenance files: the browser-only workspace has none (Storage)")
+  const mRow = rows("vehicle-service/maintenance-bills.csv").find((r) => r.Invoice === "MB-1")!
+  const { invoiceTotals: mTot } = await import("@/domain/maintenance")
+  assert.deepEqual([mRow.Vehicle, mRow["Supplier / Workshop"], num(mRow.Base), num(mRow.Total), mRow.Company], [V.regNo, "Check Auto Works", 7700.05, mTot(mBill).total, custName], "a Maintenance bill: names, base and total as the register shows them")
+  assert.equal(total("vehicle-service/maintenance-bill-items.csv", "Price"), total("vehicle-service/maintenance-bills.csv", "Base"), "Σ Maintenance item prices = Σ bill bases (no total repeated)")
   const awk = rows("operations/customers.csv").find((r) => r.Code === "AWK")!
   assert.deepEqual([awk.Customer, awk.Status, awk.Notes], [AWKWARD, "Archived", "line1\r\nline2, \"q\""], "an archived customer, with commas, quotes, line breaks and Unicode exactly")
   assert.ok(rows("operations/status-history.csv").some((r) => r.Name === AWKWARD && r.Status === "Archived"), "…and its status history")

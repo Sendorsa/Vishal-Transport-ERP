@@ -12,7 +12,7 @@
 --   1. drops the three Storage rules on storage.objects and the six functions of 20261202000200;
 --   2. drops the five Maintenance tables (their triggers, policies, indexes and grants go with them) and the eleven
 --      functions of 20261202000100;
---   3. deletes any `maintenance` permission row (none while Maintenance is Dev only);
+--   3. deletes the `maintenance` permission rows (OWNER, EMPLOYEE, EMP1 — maintenance:*);
 --   4. rebuilds private.module_resource from its current text WITHOUT the Maintenance line (every other mapping kept and
 --      verified), drops the two restrictive "Maintenance events" rules (read, write) on audit.events, and unwraps
 --      private.changed_modules back to its exact previous text.

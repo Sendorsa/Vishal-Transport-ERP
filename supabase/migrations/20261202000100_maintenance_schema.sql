@@ -14,25 +14,27 @@
 -- change polling) is wrapped so it names Maintenance only to roles with Maintenance access. It adds one RESTRICTIVE read
 -- rule on audit.events (Maintenance events only for roles with Maintenance access); every existing rule stays as it is.
 --
--- Permissions (owner, 3 Dec 2026 — temporary): Maintenance is DEV ONLY. A new resource `maintenance` with NO permission
--- rows, so only Dev's '*' matches it (src/lib/permissions.ts: UNRELEASED); the Owner, the Employee, EMP 1 and the AdBlue
--- profiles get nothing — no table, file, audit event or polling entry. The migration stops if any other role holds '*'
--- (that would grant it). Releasing it later = a migration adding `maintenance:*` rows for those roles (and removing it
--- from UNRELEASED); every rule below is already written for that, and permanent deletion would stay Owner / Dev
--- (private.can(…, 'delete'), in RLS, the audit rule "no DELETED event without the right to delete", the item-delete guard
--- and the file-cleanup functions). List entries are never deleted (no grant). Invoices are archived and restored (status),
--- which never touches their files.
+-- Permissions (owner, 4 Dec 2026): Dev and the Owner view, add, edit and delete bills; the Employee and EMP 1 view, add
+-- and edit them but never delete; the AdBlue profiles have no Maintenance at all — no table, file, audit event or
+-- polling entry. Rows `maintenance:*` for OWNER, EMPLOYEE and EMP1 (DEV holds '*'); deleting stays the Owner's and Dev's
+-- through private.can(…, 'delete') (16 Nov 2026) — in RLS, the audit rule "no DELETED event without the right to
+-- delete", the item-delete guard and the file-cleanup functions. List entries are never deleted (no grant): they are
+-- archived and restored. Bills have no archive (owner, 4 Dec 2026): a bill is deleted permanently (Owner / Dev, with a
+-- reason on its DELETED event, which keeps the whole bill); its items and attachments go with it and its files are
+-- queued for removal from Storage.
 --
 -- Amounts: an invoice's base amount = Σ its item prices (checked at COMMIT); its CGST, SGST, IGST and total are GENERATED
 -- from the invoice-level tax rate — GST = round(base × rate / 100, 2), split CGST = round(GST / 2, 2) and SGST = GST −
 -- CGST, or IGST = GST; total = base + GST — exactly the app's calculateTax (src/domain/pricing.ts) and Tyre's rounding.
 -- Names: the supplier's and each item's name are copied onto the invoice when chosen and never change afterwards (a
 -- rename or archive of a list entry changes only the list). Company: checked against the vehicle's assignment on the
--- invoice date. Every change needs its audit event in the same transaction; money / link edits, archive and restore need
--- a reason. Monthly Sheet Lock: as Tyre (an invoice's date; its items and attachments through it).
+-- invoice date. Every change needs its audit event in the same transaction; money / link edits need a reason; a deletion
+-- needs one on its DELETED event. Monthly Sheet Lock: as Tyre (an invoice's date; its items and
+-- attachments through it).
 --
--- Additive: five new tables, their functions, triggers and policies; one restrictive read rule on audit.events; one
--- module_resource line; changed_modules wrapped. No permission row (Dev only).
+-- Additive: five new tables, their functions, triggers and policies; one restrictive read and one restrictive write rule
+-- on audit.events; one module_resource line; changed_modules wrapped; three permission rows (maintenance:* for OWNER,
+-- EMPLOYEE and EMP1).
 -- Rollback: supabase/scripts/14-rollback-maintenance.sql (only while Maintenance holds no data and no audit event).
 
 begin;
@@ -56,10 +58,6 @@ begin
      or to_regclass('core.vehicle_assignments') is null or to_regclass('core.month_locks') is null or to_regclass('audit.events') is null
      or not exists (select 1 from pg_constraint where conname = 'vehicle_assignments_no_overlap' and conrelid = to_regclass('core.vehicle_assignments')) then
     raise exception 'Maintenance migration stopped: the audit system, the 16 Nov 2026 delete rule, month locks or the vehicle assignment history is missing — apply the earlier migrations first. Nothing was changed.';
-  end if;
-  -- Dev only: no role but DEV may hold '*' (it would match the new resource without any row).
-  if exists (select 1 from core.role_permissions where permission = '*' and role::text <> 'DEV') then
-    raise exception 'Maintenance migration stopped: a role other than DEV holds ''*'' and would get Maintenance. Nothing was changed.';
   end if;
   -- Order (review, 3 Dec 2026): Expense and EMP 1 check the exact text of module_resource / changed_modules before
   -- replacing them, so applied after this migration they would refuse for ever. They must already be in.
@@ -132,12 +130,11 @@ create table ops.maintenance_invoices (
   igst numeric(14, 2) generated always as (case when tax_type = 'IGST' then round(base_amount * tax_rate / 100, 2) else 0 end) stored,
   total_amount numeric(14, 2) generated always as (base_amount + round(base_amount * tax_rate / 100, 2)) stored,
   remarks text not null default '' check (length(remarks) <= 2000),
-  status text not null default 'ACTIVE' check (status in ('ACTIVE', 'ARCHIVED')), -- archived = out of the totals; restorable
   created_at timestamptz not null default clock_timestamp(),
   updated_at timestamptz not null default clock_timestamp(),
   foreign key (supplier_kind, supplier_id) references ops.maintenance_masters (kind, id)
 );
-comment on table ops.maintenance_invoices is 'Maintenance invoices: one workshop bill for one vehicle. Base = Σ its items (ops.maintenance_invoice_items); tax and total generated from the invoice-level rate.';
+comment on table ops.maintenance_invoices is 'Maintenance invoices: one workshop bill for one vehicle. Base = Σ its items (ops.maintenance_invoice_items); tax and total generated from the invoice-level rate. Never archived: deleted permanently (Owner / Dev, with a reason), taking its items and attachments.';
 create index maintenance_invoices_date_idx on ops.maintenance_invoices (date);
 create index maintenance_invoices_vehicle_idx on ops.maintenance_invoices (vehicle_id, date);
 create index maintenance_invoices_customer_idx on ops.maintenance_invoices (customer_id, date) where customer_id is not null;
@@ -207,30 +204,18 @@ comment on table ops.maintenance_storage_purges is 'Maintenance bill files queue
 create unique index maintenance_purges_open_path on ops.maintenance_storage_purges (storage_path) where completed_at is null;
 create index maintenance_purges_due_idx on ops.maintenance_storage_purges (next_attempt_at) where completed_at is null;
 
-/* ------------------------------------------------------------------ invoices: names, archive / restore */
+/* ------------------------------------------------------------------ invoices: names */
 
 create function private.maintenance_invoice_guard() returns trigger
 language plpgsql security definer set search_path = '' as $$
 declare
-  -- Generated columns are excluded: BEFORE triggers don't see their new values.
-  ignored constant text[] := array['updated_at', 'cgst', 'sgst', 'igst', 'total_amount', 'invoice_no_key'];
   m ops.maintenance_masters;
 begin
-  if tg_op = 'INSERT' then
-    if new.status <> 'ACTIVE' then
-      raise exception 'A maintenance invoice is created active.' using errcode = 'check_violation';
-    end if;
-  else
+  if tg_op = 'UPDATE' then
     if new.id <> old.id then
       raise exception 'A maintenance invoice''s id never changes.' using errcode = 'check_violation';
     end if;
     new.created_at := old.created_at;
-    if old.status = 'ARCHIVED' and new.status = 'ARCHIVED' and (to_jsonb(new) - ignored) <> (to_jsonb(old) - ignored) then
-      raise exception 'Maintenance invoice % is archived: restore it before changing it.', old.invoice_no using errcode = 'check_violation';
-    end if;
-    if new.status <> old.status and (to_jsonb(new) - ignored - 'status') <> (to_jsonb(old) - ignored - 'status') then
-      raise exception 'Archiving or restoring a maintenance invoice changes nothing else (invoice %).', old.invoice_no using errcode = 'check_violation';
-    end if;
   end if;
   -- The supplier's name is copied when the supplier is chosen and never changes afterwards.
   if tg_op = 'INSERT' or new.supplier_id <> old.supplier_id then
@@ -255,21 +240,10 @@ create trigger maintenance_invoices_guard before insert or update on ops.mainten
 create function private.maintenance_item_guard() returns trigger
 language plpgsql security definer set search_path = '' as $$
 declare
-  inv text;
-  st text;
   m ops.maintenance_masters;
 begin
-  if tg_op = 'DELETE' then
-    inv := old.invoice_id;
-  else
-    inv := new.invoice_id;
-  end if;
   if tg_op = 'UPDATE' and (new.invoice_id <> old.invoice_id or new.id <> old.id) then
     raise exception 'A maintenance item never moves to another invoice.' using errcode = 'check_violation';
-  end if;
-  select status into st from ops.maintenance_invoices where id = inv; -- none while its invoice is being deleted
-  if st = 'ARCHIVED' then
-    raise exception 'The invoice is archived: restore it before changing its items.' using errcode = 'check_violation';
   end if;
   if tg_op = 'DELETE' then
     return old;
@@ -332,7 +306,7 @@ create constraint trigger maintenance_invoice_items_lines after insert or update
 
 -- The company is the vehicle's customer on the invoice date (at most one assignment covers a date: no overlap), or Office
 -- when none does or the covering one has no customer. Checked when the invoice is made and whenever its date, vehicle or
--- company changes — not on archive / restore (history never moves). Exactly the app's rule (api periodsOf): a vehicle
+-- company changes (a back-dated transfer that would move it is refused by the app: movedRecords). Exactly the app's rule (api periodsOf): a vehicle
 -- WITH assignment rows is resolved from them alone; a vehicle with NONE is resolved by the app from the vehicle record and
 -- its fuel entries (inferAssignments), which the database can't repeat — so it isn't checked here (review, 3 Dec 2026).
 -- scripts/production-readonly/37-maintenance-assignment-diagnostic.sql lists those vehicles.
@@ -371,8 +345,8 @@ create constraint trigger maintenance_invoices_company after insert or update on
   deferrable initially deferred for each row execute function private.maintenance_invoice_company();
 
 -- Reasons (owner, 2 Dec 2026): an edit of money or links (date, vehicle, company, supplier, invoice number, Service KM,
--- tax, base, or any item) needs a reason on the invoice's UPDATED event; archive and restore on their ARCHIVED / RESTORED
--- event; permanent deletion on its DELETED event (audit.events' own rule lets an empty reason through — not here).
+-- tax, base, or any item) needs a reason on the invoice's UPDATED event; permanent deletion on its DELETED event
+-- (audit.events' own rule lets an empty reason through — not here).
 -- Items created with their invoice, or removed with it, need none of their own.
 create function private.maintenance_edit_reason() returns trigger
 language plpgsql security definer set search_path = '' as $$
@@ -390,8 +364,6 @@ begin
     end if;
     if tg_op = 'DELETE' then
       need := 'DELETED';
-    elsif (o ->> 'status') is distinct from (n ->> 'status') then
-      need := case when n ->> 'status' = 'ARCHIVED' then 'ARCHIVED' else 'RESTORED' end;
     elsif exists (select 1 from unnest(money_cols) c where (o -> c) is distinct from (n -> c)) then
       need := 'UPDATED';
     else
@@ -454,27 +426,19 @@ language sql stable set search_path = '' as $$
      and has_table_privilege(current_user, 'storage.objects', 'SELECT') and has_table_privilege(current_user, 'storage.buckets', 'SELECT')
 $$;
 
--- Insert: an active invoice, at most 10 live (PENDING + STORED) — the invoice row is locked first, so two uploads at
--- once can't pass the limit. Always starts PENDING, now. Update: only the status moves, PENDING → STORED (the object is in
--- the bucket with this size and type, within 24 h) or PENDING → EXPIRED (after 24 h). Delete: not while archived.
+-- Insert: at most 10 live (PENDING + STORED) per invoice — the invoice row is locked first, so two uploads at once
+-- can't pass the limit. Always starts PENDING, now. Update: only the status moves, PENDING → STORED (the object is in the
+-- bucket with this size and type, within 24 h) or PENDING → EXPIRED (after 24 h).
 create function private.maintenance_attachment_guard() returns trigger
 language plpgsql security definer set search_path = '' as $$
 declare
-  st text;
   live integer;
   meta jsonb;
 begin
-  if tg_op = 'DELETE' then
-    select status into st from ops.maintenance_invoices where id = old.invoice_id; -- none while its invoice is being deleted
-    if st = 'ARCHIVED' then
-      raise exception 'The invoice is archived: restore it before removing an attachment.' using errcode = 'check_violation';
-    end if;
-    return old;
-  end if;
   if tg_op = 'INSERT' then
-    select status into st from ops.maintenance_invoices where id = new.invoice_id for update;
-    if st is distinct from 'ACTIVE' then
-      raise exception 'Attachments are added only to an active maintenance invoice.' using errcode = 'check_violation';
+    perform 1 from ops.maintenance_invoices where id = new.invoice_id for update;
+    if not found then
+      raise exception 'Attachments are added only to a saved maintenance invoice.' using errcode = 'check_violation';
     end if;
     select count(*) into live from ops.maintenance_attachments where invoice_id = new.invoice_id and status in ('PENDING', 'STORED');
     if live >= 10 then
@@ -494,10 +458,6 @@ begin
     return new;
   end if;
   if old.status = 'PENDING' and new.status = 'STORED' then
-    select status into st from ops.maintenance_invoices where id = new.invoice_id;
-    if st is distinct from 'ACTIVE' then
-      raise exception 'Attachments are added only to an active maintenance invoice.' using errcode = 'check_violation';
-    end if;
     if old.created_at <= clock_timestamp() - interval '24 hours' then
       raise exception 'This upload was not completed within 24 hours. Add the file again.' using errcode = 'check_violation';
     end if;
@@ -523,7 +483,7 @@ begin
   end if;
   raise exception 'A stored or expired attachment never changes status.' using errcode = 'check_violation';
 end $$;
-create trigger maintenance_attachments_guard before insert or update or delete on ops.maintenance_attachments
+create trigger maintenance_attachments_guard before insert or update on ops.maintenance_attachments
   for each row execute function private.maintenance_attachment_guard();
 
 -- Every change has its own audit event in the same transaction; a deletion has its own DELETED event or its invoice's
@@ -622,7 +582,9 @@ create constraint trigger maintenance_invoice_items_require_audit after insert o
 
 /* ------------------------------------------------------------------ permissions, grants and RLS */
 
--- Dev only (owner, 3 Dec 2026): NO permission rows — Dev's '*' is the only match (checked above: no other role holds '*').
+-- Owner, 4 Dec 2026: Dev ('*') and the Owner everything; the Employee and EMP 1 view / add / edit — `maintenance:*` gives
+-- them no delete, because private.can refuses 'delete' to every role but OWNER and DEV. The AdBlue profiles: no row.
+insert into core.role_permissions (role, permission) values ('OWNER', 'maintenance:*'), ('EMPLOYEE', 'maintenance:*'), ('EMP1', 'maintenance:*');
 
 -- Audit history, record history and the 20-second change polling map the module to its permission: rebuilt from the
 -- CURRENT definition with one more line, every existing mapping kept — and verified.
@@ -684,7 +646,7 @@ create policy "Edit maintenance list entries" on ops.maintenance_masters for upd
 create policy "Read maintenance invoices" on ops.maintenance_invoices for select to authenticated using ((select private.can('maintenance', 'view')));
 create policy "Add maintenance invoices" on ops.maintenance_invoices for insert to authenticated
   with check ((select private.can('maintenance', 'create')) and private.month_open(date));
--- Edit, archive and restore: `edit`, on the old and the new month.
+-- Edit: `edit`, on the old and the new month.
 create policy "Edit maintenance invoices" on ops.maintenance_invoices for update to authenticated
   using ((select private.can('maintenance', 'edit')) and private.month_open(date))
   with check ((select private.can('maintenance', 'edit')) and private.month_open(date));
@@ -718,7 +680,7 @@ create policy "Delete maintenance attachments" on ops.maintenance_attachments fo
   using ((select private.can('maintenance', 'delete'))
          and exists (select 1 from ops.maintenance_invoices i where i.id = invoice_id and private.month_open(i.date)));
 
--- The cleanup queue: read by those who may delete Maintenance files (`delete`: Dev only today).
+-- The cleanup queue: read by those who may delete Maintenance files (`delete`: the Owner and Dev).
 create policy "Read maintenance file cleanup" on ops.maintenance_storage_purges for select to authenticated
   using ((select private.can('maintenance', 'delete')));
 

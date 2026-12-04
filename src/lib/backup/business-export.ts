@@ -21,6 +21,7 @@ import { fillMileage, previousOdometers } from "@/domain/diesel"
 import { currentDeployment } from "@/domain/drivers"
 import { BILL_STATUS_LABEL, BROKER_ENTRY_LABEL, EXPENSE_SECTIONS, allocatedFromPayment, allocatedToBill, billOutstanding, billStatus, brokerAccounts, customerOfRecord, customerOnDate, isBrokerBill, isBrokerPayment, paymentAdvance, textKey, validityOf, VALIDITY_LABEL } from "@/domain/expenses"
 import { PRICING_MODELS } from "@/domain/pricing"
+import { invoiceTotals as maintenanceTotals, OFFICE_LABEL as MAINTENANCE_OFFICE } from "@/domain/maintenance"
 import { historyOf } from "@/domain/status-history"
 import { ledgerFor, openingOf, stationLedger } from "@/domain/station-ledger"
 import { fillAmount, isStockPool, isTankerFill, loadsAsStationPurchases, tankerLabel, tankerLedger, tankerMoves, tankerOf, valueTankers } from "@/domain/tanker"
@@ -30,7 +31,7 @@ import { businessUnitLabel, fuelLabel } from "@/lib/constants"
 import { csvField } from "@/lib/csv"
 import { monthKey, round2 } from "@/lib/format"
 import { roleLabel } from "@/lib/permissions"
-import type { AdBlueEntry, AdBluePayment, AdBluePurchase, AdBlueVendor, BrokerAllocation, Broker, Customer, DieselEntry, Driver, Expense, ExpenseMonthLock, ExpenseSection, FuelStation, IndustrialSupply, Invoice, MonthLock, Payment, Role, Settings, Tanker, TankerAdjustment, TankerDispense, TankerLoad, TankerTransfer, Trip, TyreInvoice, TyreMaster, TyrePayment, Vehicle, VehicleAssignment } from "@/lib/types"
+import type { AdBlueEntry, AdBluePayment, AdBluePurchase, AdBlueVendor, BrokerAllocation, Broker, Customer, DieselEntry, Driver, Expense, ExpenseMonthLock, ExpenseSection, FuelStation, IndustrialSupply, Invoice, MonthLock, Payment, Role, Settings, Tanker, TankerAdjustment, TankerDispense, TankerLoad, TankerTransfer, Trip, TyreInvoice, TyreMaster, TyrePayment, Vehicle, VehicleAssignment, MaintenanceInvoice, MaintenanceMaster } from "@/lib/types"
 import type { api as Api } from "@/lib/api"
 import { zipStored } from "./zip"
 
@@ -57,6 +58,8 @@ export interface BusinessData {
   tyreMasters: TyreMaster[]
   tyreInvoices: TyreInvoice[]
   tyrePayments: TyrePayment[]
+  maintenanceMasters: MaintenanceMaster[]
+  maintenanceInvoices: MaintenanceInvoice[]
   expenses: Expense[]
   brokers: Broker[]
   brokerAllocations: BrokerAllocation[]
@@ -653,6 +656,67 @@ export function buildBusinessTables(d: BusinessData, today: string): CsvTable[] 
     ])
   )
 
+  /* ------------------------------------------------------------------ Vehicle Service → Maintenance (4 Dec 2026) */
+  const mTotals = (x: MaintenanceInvoice) => maintenanceTotals(x)
+  const maintenanceBills = byDate(d.maintenanceInvoices)
+  tables.push(
+    sheet("vehicle-service/maintenance-bills.csv", "Vehicle Service → Maintenance (register)", "Every maintenance bill (deleted bills are gone — the audit log keeps them): totals = Σ its item prices + tax.", maintenanceBills, [
+      ["Date", (x) => x.date],
+      ["Invoice", (x) => x.invoiceNo],
+      ["Company", (x) => (x.office ? MAINTENANCE_OFFICE : cust(x.customerId))],
+      ["Vehicle", (x) => reg(x.vehicleId)],
+      ["Vehicle Type", (x) => typeName(vehicle.get(x.vehicleId)?.typeCode ?? "")],
+      ["Supplier / Workshop", (x) => x.supplierName],
+      ["Service KM", (x) => x.serviceKm],
+      ["Items", (x) => x.items.length],
+      ["Base", (x) => mTotals(x).base],
+      ["Tax Type", (x) => (x.taxType === "IGST" ? "IGST" : "SGST + CGST")],
+      ["Tax Rate %", (x) => x.taxRate],
+      ["SGST", (x) => mTotals(x).sgst],
+      ["CGST", (x) => mTotals(x).cgst],
+      ["IGST", (x) => mTotals(x).igst],
+      ["Tax", (x) => mTotals(x).tax],
+      ["Total", (x) => mTotals(x).total],
+      ["Files", (x) => x.attachments.length],
+      ["Remarks", (x) => x.remarks],
+    ]),
+    sheet(
+      "vehicle-service/maintenance-bill-items.csv",
+      "Vehicle Service → Maintenance (bill items)",
+      "Every item line of every bill (Σ item prices = the bill's Base).",
+      maintenanceBills.flatMap((x) => x.items.map((i, n) => ({ x, i, n }))),
+      [
+        ["Date", (r) => r.x.date],
+        ["Invoice", (r) => r.x.invoiceNo],
+        ["Vehicle", (r) => reg(r.x.vehicleId)],
+        ["Supplier / Workshop", (r) => r.x.supplierName],
+        ["Line", (r) => r.n + 1],
+        ["Maintenance Item", (r) => r.i.itemName],
+        ["Price", (r) => r.i.price],
+      ]
+    ),
+    sheet(
+      "vehicle-service/maintenance-bill-files.csv",
+      "Vehicle Service → Maintenance (bill files)",
+      "Every file attached to a bill (the files themselves are in Supabase Storage — see docs/DATABASE_BACKUP_AND_RESTORE.md).",
+      maintenanceBills.flatMap((x) => x.attachments.map((a) => ({ x, a }))),
+      [
+        ["Date", (r) => r.x.date],
+        ["Invoice", (r) => r.x.invoiceNo],
+        ["Vehicle", (r) => reg(r.x.vehicleId)],
+        ["File", (r) => r.a.fileName],
+        ["Type", (r) => (r.a.mimeType === "application/pdf" ? "PDF" : r.a.mimeType === "image/png" ? "PNG" : "JPG")],
+        ["Size (bytes)", (r) => r.a.sizeBytes],
+        ["Status", (r) => (r.a.status === "STORED" ? "Stored" : "Upload not finished")],
+      ]
+    ),
+    sheet("vehicle-service/maintenance-lists.csv", "Vehicle Service → Maintenance (lists)", "Maintenance suppliers / workshops and items (archived ones too).", [...d.maintenanceMasters].sort((a, b) => a.kind.localeCompare(b.kind) || a.name.localeCompare(b.name)), [
+      ["List", (m) => (m.kind === "SUPPLIER" ? "Supplier / workshop" : "Maintenance item")],
+      ["Name", (m) => m.name],
+      ["Status", (m) => statusLabel(m.status)],
+    ])
+  )
+
   /* ------------------------------------------------------------------ Expense */
   const customerOn = customerOnDate(d.assignments)
   const section = (s: ExpenseSection) => byDate(d.expenses.filter((x) => x.section === s))
@@ -947,7 +1011,7 @@ export const NOT_IN_BUSINESS_EXPORT = [
   "User accounts, roles, permissions and customer access — system administration; in the JSON backup.",
   "Expense import batches — Dev's record of imports from browser backups; in the JSON backup.",
   "The internal 'Diesel Tanker' fuel source — not a station; its fills are in fuel/diesel-entries.csv (Source = Tanker).",
-  "Maintenance — paused, Dev-only prototype screens on demo data, not stored in the database yet.",
+  "Maintenance bill file contents — kept in Supabase Storage; listed in vehicle-service/maintenance-bill-files.csv.",
   "Supabase Auth, Storage files and database objects — see docs/DATABASE_BACKUP_AND_RESTORE.md.",
 ]
 

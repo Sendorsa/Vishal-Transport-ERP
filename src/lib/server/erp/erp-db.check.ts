@@ -1376,6 +1376,80 @@ async function main() {
       }
     }
 
+    /* -------------------------------------------------------------- 12k. Maintenance on the shared database (owner, 4 Dec 2026) */
+    // The real API → engine → tables.ts → RLS, triggers and the Storage rules: the Employee saves and edits a bill (a line
+    // removed inside its audited edit) and attaches a file (record → upload as the user → confirm); the Employee can't
+    // delete; the Owner deletes — items and file records go, the file is queued with the reason and removed through the
+    // Storage API; the AdBlue profiles are refused by the method list and RLS. Bills have no archive status.
+    {
+      type MI = import("@/lib/types").MaintenanceInvoice
+      type MM = import("@/lib/types").MaintenanceMaster
+      type MA = import("@/lib/types").MaintenanceAttachment
+      const { invoiceTotals } = await import("@/domain/maintenance")
+      /** Raw SQL as a signed-in user (RLS on), committed — what the file-cleanup route and the Storage API do. */
+      const commitAs = async <T,>(id: RequestIdentity, text: string): Promise<T[]> => {
+        await db.exec("begin")
+        try {
+          await db.exec(`set local role authenticated; select set_config('request.jwt.claim.sub', '${id.userId}', true);`)
+          const r = (await db.exec(text)).at(-1)?.rows ?? []
+          await db.exec("commit")
+          return r as T[]
+        } catch (e) {
+          await db.exec("rollback").catch(() => undefined)
+          throw e
+        }
+      }
+      const n = async (text: string) => Number(Object.values((await db.query(text)).rows[0] as Record<string, unknown>)[0])
+      for (const id of [TATA, ADB]) {
+        for (const m of ["maintenance.list", "maintenance.create", "maintenance.remove", "maintenance.addAttachment", "maintenanceMasters.list", "maintenanceMasters.create"])
+          await assert.rejects(call(id, m, {}), /refused by the method list/, `${id.role}: ${m} refused by the method list`)
+        assert.equal((await rowsAs<{ n: number }>(id, `select count(*)::int n from ops.maintenance_invoices`))[0].n, 0, `${id.role}: RLS shows no bill`)
+      }
+      const sup = await call<MM>(EMP, "maintenanceMasters.create", { kind: "SUPPLIER", name: "Hosur Auto Garage" })
+      const oil = await call<MM>(EMP, "maintenanceMasters.create", { kind: "ITEM", name: "Engine oil change" })
+      const pads = await call<MM>(EMP, "maintenanceMasters.create", { kind: "ITEM", name: "Brake pads" })
+      const body = { invoiceNo: "A-17", date: today, vehicleId: vA.id, supplierId: sup.id, serviceKm: 212800, taxType: "CGST_SGST", taxRate: 18, items: [{ itemId: oil.id, price: 650.05 }, { itemId: pads.id, price: 1250 }], remarks: "" }
+      const b = await call<MI>(EMP, "maintenance.create", body)
+      const dbRow = (await db.query<{ base: number; total: number; c: string | null }>(`select base_amount::float8 base, total_amount::float8 total, customer_id c from ops.maintenance_invoices where id = $1`, [b.id])).rows[0]
+      assert.deepEqual([dbRow.base, dbRow.total, dbRow.c], [invoiceTotals(b).base, invoiceTotals(b).total, b.customerId], "the Employee saves a bill: the database's generated total = the app's")
+      assert.equal(await n(`select count(*) from information_schema.columns where table_schema = 'ops' and table_name = 'maintenance_invoices' and column_name = 'status'`), 0, "no archive status")
+      const listed = await call<MI[]>(OWNER, "maintenance.list")
+      const noTimes = (x: MI) => ({ ...x, createdAt: "", updatedAt: "" })
+      assert.deepEqual(noTimes(listed.find((x) => x.id === b.id)!), noTimes(b), "read back exactly as saved (every field through tables.ts)")
+      // A line removed inside the Employee's own audited edit (the item-delete guard), with the reason it needs.
+      await assert.rejects(call(EMP, "maintenance.update", b.id, { ...body, items: [{ id: b.items[0].id, itemId: oil.id, price: 650.05 }] }), /reason for changing the items/, "a line removed needs a reason")
+      const e = await call<MI>(EMP, "maintenance.update", b.id, { ...body, items: [{ id: b.items[0].id, itemId: oil.id, price: 650.05 }] }, "Pads were not replaced")
+      assert.deepEqual([e.items.map((i) => i.id), await n(`select count(*) from ops.maintenance_invoice_items where invoice_id = '${b.id}'`)], [[b.items[0].id], 1], "the Employee edits a bill: the removed line is deleted, the kept one keeps its id")
+      // A bill file: the record (PENDING), the upload as the user (Storage stand-in, its rules), the confirm (STORED).
+      const a = await call<MA>(EMP, "maintenance.addAttachment", b.id, { fileName: "Hosur bill A-17.pdf", mimeType: "application/pdf", sizeBytes: 2048 })
+      assert.equal(a.storagePath, `invoices/${b.id}/${a.id}.pdf`, "its path is built from ids, never the file name")
+      await assert.rejects(call(EMP, "maintenance.confirmAttachment", b.id, a.id), /not been uploaded yet/, "confirmed only once the file is in Storage")
+      await commitAs(OWNER, `insert into storage.objects (bucket_id, name, owner, metadata) values ('maintenance-bills', '${a.storagePath}', auth.uid(), '{"size": 2048, "mimetype": "application/pdf"}')`).then(
+        () => assert.fail("only the uploader may upload to its path"),
+        (err: Error) => assert.match(err.message, /row-level security|row level security/)
+      )
+      await commitAs(EMP, `insert into storage.objects (bucket_id, name, owner, metadata) values ('maintenance-bills', '${a.storagePath}', auth.uid(), '{"size": 2048, "mimetype": "application/pdf"}')`)
+      assert.equal((await call<MA>(EMP, "maintenance.confirmAttachment", b.id, a.id)).status, "STORED")
+      assert.equal(await n(`select count(*) from ops.maintenance_attachments where id = '${a.id}' and status = 'STORED' and uploaded_by = '${P.EMP}'`), 1, "STORED, recorded as the Employee's upload")
+      assert.equal((await call<MI[]>(OWNER, "maintenance.list")).find((x) => x.id === b.id)!.attachments.map((x) => x.status).join(), "STORED", "…and listed with the bill")
+      // The Employee deletes nothing — not the bill, not the file.
+      await assert.rejects(call(EMP, "maintenance.remove", b.id, "Not allowed"), /can't|permission|not allowed/i, "the Employee can't delete a bill")
+      await assert.rejects(call(EMP, "maintenance.removeAttachment", b.id, a.id, "Not allowed"), /can't|permission|not allowed/i, "…nor a file")
+      // The Owner deletes the bill: items and file records go (cascade), the file is queued with the reason.
+      await assert.rejects(call(OWNER, "maintenance.remove", b.id, ""), /reason/i, "a deletion needs a reason")
+      await call(OWNER, "maintenance.remove", b.id, "Duplicate bill")
+      assert.equal(await n(`select (select count(*) from ops.maintenance_invoices where id = '${b.id}') + (select count(*) from ops.maintenance_invoice_items where invoice_id = '${b.id}') + (select count(*) from ops.maintenance_attachments where invoice_id = '${b.id}')`), 0, "the bill, its items and its file record are gone")
+      assert.deepEqual((await db.query(`select reason, requested_by::text who from ops.maintenance_storage_purges where attachment_id = '${a.id}' and completed_at is null`)).rows, [{ reason: "Duplicate bill", who: P.OWNER }], "its file is queued for removal with the deletion's reason")
+      assert.deepEqual((await db.query(`select actor_role::text r, reason from audit.events where record_id = '${b.id}' and action = 'DELETED'`)).rows, [{ r: "OWNER", reason: "Duplicate bill" }], "the DELETED event: who and why")
+      // The file-cleanup pass (POST /api/erp/maintenance-files) as the Owner: claim → Storage remove() → finish → completed.
+      const claimed = await commitAs<{ id: number; storage_path: string }>(OWNER, `select id, storage_path from private.maintenance_purge_claim(50)`)
+      assert.ok(claimed.some((c) => c.storage_path === a.storagePath), "the Owner claims the queued file")
+      await commitAs(OWNER, `select set_config('storage.allow_delete_query', 'true', true); delete from storage.objects where bucket_id = 'maintenance-bills' and name = '${a.storagePath}'`)
+      for (const c of claimed) assert.equal((await commitAs<{ r: string }>(OWNER, `select private.maintenance_purge_finish(${c.id}, null) r`))[0].r, "completed")
+      assert.equal(await n(`select count(*) from storage.objects where name = '${a.storagePath}'`) + (await n(`select count(*) from ops.maintenance_storage_purges where completed_at is null`)), 0, "no orphan: the file is gone from Storage and the queue is done")
+      await assert.rejects(commitAs(EMP, `select * from private.maintenance_purge_claim(1)`), /can't remove maintenance files/, "the Employee never removes files")
+    }
+
     /* -------------------------------------------------------------- 12g. AdBlue supplier payments (owner, 18 Nov 2026) */
     {
       type AP = import("@/lib/types").AdBluePayment
@@ -1829,8 +1903,10 @@ async function main() {
   await db.exec(REF(partA))
   const inv1 = await inventory()
   for (const [t, n] of Object.entries(inv1.tables))
-    if (!["public.profiles", "core.role_permissions", "core.companies", "core.vehicle_types", "core.app_settings", "finance.payment_categories", "audit.events", "audit.reviews"].includes(t))
+    // The Maintenance file-cleanup queue is never deleted from (05 keeps it: its rows say which files left Storage).
+    if (!["public.profiles", "core.role_permissions", "core.companies", "core.vehicle_types", "core.app_settings", "finance.payment_categories", "audit.events", "audit.reviews", "ops.maintenance_storage_purges"].includes(t))
       assert.equal(n, t === "fuel.fuel_stations" ? 1 : 0, `part A cleared ${t}`)
+  assert.equal(inv1.tables["ops.maintenance_storage_purges"], inv0.tables["ops.maintenance_storage_purges"], "the Maintenance file-cleanup queue kept")
   assert.deepEqual(inv1.accounts, inv0.accounts, "every profile, auth user and identity exactly as before")
   for (const t of ["core.role_permissions", "core.companies", "core.vehicle_types", "core.app_settings", "finance.payment_categories", "audit.reviews"]) assert.equal(inv1.tables[t], inv0.tables[t], `${t} kept`)
   assert.ok(inv1.tables["audit.events"] > inv0.tables["audit.events"], "part A only adds to the audit trail")

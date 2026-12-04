@@ -30,9 +30,11 @@ import { assignmentIndex, assignmentOn, correctedPeriods, handedOverBy, inferAss
 import { endOfMonthISO, formatDate, formatINR, formatNumber, monthKey, round2, todayISO, formatLitres } from "@/lib/format"
 import { appendAuditEvent, appendAuditReviews, readAuditEvents, readAuditReviews, readCollection, readTargeted, readSettings, runInTransaction, writeCollection, writeSettings } from "@/lib/storage/local-store"
 import type { BusinessData } from "@/lib/backup/business-export"
+import type { MaintenanceAttachment, MaintenanceInvoice, MaintenanceMaster, MaintenanceMasterKind } from "@/lib/types"
 import type { AdBlueEntry, AdBluePayment, AdBluePurchase, AdBlueVendor, AuditEvent, Broker, BrokerAllocation, CompanyCode, CompanyScope, Expense, ExpenseImportBatch, ExpenseImportItem, ExpenseMonthLock, ExpenseSection, Customer, DieselEntry, Driver, FuelStation, IndustrialSupply, Invoice, NewEntity, TyreInvoice, TyreInvoiceItem, TyreMaster, TyreMasterKind, TyrePayment, TyreTaxType, Payment, PaymentMode, Settings, Tanker, TankerAdjustment, TankerDispense, TankerLoad, TankerTransfer, Trip, Vehicle, VehicleAssignment } from "@/lib/types"
 import { EXPENSE_COLLECTIONS, ensureSeeded, expenseRestorePlan, exportBackup, loadDemoData, loadEmptyWorkspace, parseBackup, restoreBackup, type BackupFile } from "./bootstrap"
 import { createLocalRepository, latency, newId, NotFoundError } from "./repository"
+import { attachmentPath, attachmentProblem, financialChanges as maintenanceChanges, invoiceTotals as maintenanceTotalsOf, lineProblem as maintenanceLineProblem, MAX_ATTACHMENTS as MAX_MAINTENANCE_FILES, OFFICE_LABEL as MAINTENANCE_OFFICE, serviceKmProblem, taxRateProblem, type MaintenanceInvoiceInput } from "@/domain/maintenance"
 import { ConflictError, pendingVersions, runWithVersions } from "@/lib/versions"
 import { NeedData, requestScope } from "@/lib/request-scope"
 import type { AuditSqlFilter, AuditSqlPage } from "@/lib/server/erp/tables"
@@ -92,6 +94,8 @@ const industrialSupplies = createLocalRepository("industrial_supplies", "ind") /
 const tyreMasters = createLocalRepository("tyre_masters", "tym") // /api/tyre-masters
 const tyreInvoices = createLocalRepository("tyre_invoices", "tyr") // /api/tyre-invoices
 const tyrePayments = createLocalRepository("tyre_payments", "tpy") // /api/tyre-payments
+const maintenanceMasters = createLocalRepository("maintenance_masters", "mms") // Maintenance → Lists (suppliers, items)
+const maintenanceInvoices = createLocalRepository("maintenance_invoices", "mnt") // Maintenance bills (items and file records inside)
 const expenses = createLocalRepository("expenses", "exp") // Expense module (Phase 1: browser backend only)
 const brokers = createLocalRepository("brokers", "brk") // Broker Charges → broker list (Phase 1: browser backend only)
 const expenseMonthLocks = createLocalRepository("expense_month_locks", "eml") // Expense → locked section-months
@@ -290,7 +294,12 @@ const who = (id: string | null) => (id ? customerName(id) : "no customer")
 
 /** The records a dated assignment change must not move (`movedRecords`): every diesel / AdBlue entry and trip. */
 const attributedRecords = (): AttributedRecords => ({
-  entries: [...readCollection("diesel_entries").map((e) => ({ ...e, kind: "diesel" as const })), ...readCollection("adblue_entries").map((e) => ({ ...e, kind: "AdBlue" as const }))],
+  entries: [
+    ...readCollection("diesel_entries").map((e) => ({ ...e, kind: "diesel" as const })),
+    ...readCollection("adblue_entries").map((e) => ({ ...e, kind: "AdBlue" as const })),
+    // Maintenance bills (4 Dec 2026): saved under the vehicle's customer on their date — a transfer must never move one.
+    ...readCollection("maintenance_invoices").map((x) => ({ vehicleId: x.vehicleId, customerId: x.customerId, date: x.date, kind: "Maintenance" as const })),
+  ],
   trips: readCollection("trips"),
 })
 
@@ -299,7 +308,7 @@ function movedMessage(p: MovedRecord, reg: string, what: "start date" | "effecti
   const an = what === "effective date" ? "an effective date" : "a start date"
   const more = p.more ? ` ${p.more} more record${p.more === 1 ? "" : "s"} would move too.` : ""
   if (p.kind === "MOVES_ENTRY")
-    return `${reg} has a ${p.record} entry on ${formatDate(p.date)}${p.litres ? ` (${formatLitres(p.litres)})` : ""} reported under ${who(p.from)}. This ${what} would move it to ${who(p.to)}, and history never moves silently. Correct that entry first, or choose ${an} that leaves it where it is.${more}`
+    return `${reg} has ${p.record === "Maintenance" ? "a Maintenance bill" : `a ${p.record} entry`} on ${formatDate(p.date)}${p.litres ? ` (${formatLitres(p.litres)})` : ""} reported under ${who(p.from)}. This ${what} would move it to ${who(p.to)}, and history never moves silently. Correct that entry first, or choose ${an} that leaves it where it is.${more}`
   return `${reg} has a trip${p.tripNo ? ` ${p.tripNo}` : ""} on ${formatDate(p.date)} billed to ${who(p.customerId)}. This ${what} would change where that trip is shown. Correct that trip first, or choose ${an} that leaves it where it is.${more}`
 }
 
@@ -837,6 +846,119 @@ async function setTyreMasterStatus(id: string, status: TyreMaster["status"]) {
   })
 }
 
+/* ------------------------------------------------------------------ Vehicle Service → Maintenance (owner, 2 / 4 Dec 2026) */
+
+/**
+ * Who may do what (owner, 4 Dec 2026): view, add, edit — Dev, the Owner, the Employee and EMP 1; delete a bill or remove
+ * a file — the Owner and Dev (canDelete); the AdBlue profiles nothing (no `maintenance` permission; on the shared
+ * database also off their method list and refused by RLS and the Storage rules).
+ */
+function assertMaintenanceView() {
+  if (!can(currentRole(), "maintenance")) throw new PermissionError("Your role can't open Maintenance.")
+}
+const MAINTENANCE_KINDS: MaintenanceMasterKind[] = ["SUPPLIER", "ITEM"]
+const maintenanceListLabel = (kind: MaintenanceMasterKind) => (kind === "SUPPLIER" ? "supplier / workshop" : "maintenance item")
+
+/** List names are unique per list (spaces / case ignored, archived entries included). */
+function checkMaintenanceMaster(kind: MaintenanceMasterKind, name: string, id?: string) {
+  if (!MAINTENANCE_KINDS.includes(kind)) throw new Error("Unknown Maintenance list")
+  const clean = cleanName(typeof name === "string" ? name : "")
+  if (!clean) throw new Error(`Enter the ${maintenanceListLabel(kind)} name`)
+  if (clean.length > 120) throw new Error("The name is too long (120 characters at most)")
+  const dup = readCollection("maintenance_masters").find((m) => m.kind === kind && m.id !== id && masterKey(m.name) === masterKey(clean))
+  if (dup) throw new Error(`${dup.name} already exists${dup.status === "ARCHIVED" ? " (archived) — restore it instead" : ""}.`)
+  return clean
+}
+
+async function setMaintenanceMasterStatus(id: string, status: MaintenanceMaster["status"]) {
+  return tx(async () => {
+    assertCan("maintenance", "edit")
+    const before = await maintenanceMasters.get(id)
+    if (!before) throw new NotFoundError("Maintenance list entry", id)
+    if (before.status === status) return before
+    const after = await maintenanceMasters.update(id, { status })
+    audit({ action: status === "ARCHIVED" ? "ARCHIVED" : "RESTORED", ...meta.maintenanceMaster(after), before, after })
+    return after
+  })
+}
+
+/** A list entry a bill may use: of the right list and active — unless the bill already used it (`keep`). */
+function maintenanceMasterOk(kind: MaintenanceMasterKind, id: string, keep: string[]): MaintenanceMaster {
+  const m = readCollection("maintenance_masters").find((x) => x.id === id && x.kind === kind)
+  if (!m) throw new Error(`Choose or add the ${maintenanceListLabel(kind)}`)
+  if (m.status === "ARCHIVED" && !keep.includes(id)) throw new Error(`${m.name} is archived. Restore it in Lists to use it again.`)
+  return m
+}
+
+/**
+ * A validated bill. The company is the vehicle's customer on the bill date (as Tyre: never guessed; Office / No Customer
+ * only when chosen for a vehicle without one). Names are copied from the lists when chosen and kept afterwards (an edit
+ * that keeps the same supplier / item keeps its saved name). `before`: the bill being edited (its lines keep their ids).
+ */
+function checkMaintenanceInvoice(input: MaintenanceInvoiceInput, before?: MaintenanceInvoice): Omit<MaintenanceInvoice, "id" | "createdAt" | "updatedAt"> {
+  const invoiceNo = typeof input.invoiceNo === "string" ? input.invoiceNo.trim() : ""
+  if (!invoiceNo) throw new Error("Enter the invoice number")
+  if (invoiceNo.length > 60) throw new Error("The invoice number is at most 60 characters")
+  if (!isCalendarDate(input.date ?? "")) throw new Error("Enter the invoice date")
+  if (input.date > todayISO()) throw new Error("An invoice can't be dated in the future.")
+  const v = readCollection("vehicles").find((x) => x.id === input.vehicleId)
+  if (!v) throw new Error("Choose the vehicle")
+  const customerId = assignmentOn(assignmentIndex(periodsOf(input.vehicleId)), input.vehicleId, input.date)?.customerId ?? null
+  if (customerId && input.office) throw new Error(`${v.regNo} is assigned to ${customerName(customerId)} on ${formatDate(input.date)}, so the bill belongs to ${customerName(customerId)} — it can't be recorded as ${MAINTENANCE_OFFICE}.`)
+  if (!customerId && !input.office) throw new Error(`${v.regNo} has no customer assignment on ${formatDate(input.date)}. Check the invoice date, or record it as ${MAINTENANCE_OFFICE}.`)
+  assertOpen(input.vehicleId, customerId, input.date)
+  const keep = before ? [before.supplierId, ...before.items.map((i) => i.itemId)] : []
+  const supplier = maintenanceMasterOk("SUPPLIER", input.supplierId, keep)
+  const km = serviceKmProblem(String(input.serviceKm ?? ""))
+  if (km) throw new Error(km)
+  if (input.taxType !== "CGST_SGST" && input.taxType !== "IGST") throw new Error("Choose SGST + CGST or IGST")
+  const rate = taxRateProblem(String(input.taxRate ?? ""))
+  if (rate) throw new Error(rate)
+  if (!Array.isArray(input.items) || !input.items.length) throw new Error("Add at least one maintenance item")
+  const own = new Map(before?.items.map((i) => [i.id, i]) ?? [])
+  const items = input.items.map((raw, n) => {
+    const problem = maintenanceLineProblem({ itemId: raw.itemId ?? "", price: String(raw.price ?? "") })
+    if (problem) throw new Error(`Item ${n + 1}: ${problem}`)
+    const item = maintenanceMasterOk("ITEM", raw.itemId, keep)
+    const saved = raw.id ? own.get(raw.id) : undefined
+    return { id: saved ? saved.id : newId("mni"), itemId: item.id, itemName: saved && saved.itemId === item.id ? saved.itemName : item.name, price: Number(raw.price) }
+  })
+  const remarks = (typeof input.remarks === "string" ? input.remarks : "").trim()
+  if (remarks.length > 2000) throw new Error("Remarks are at most 2000 characters")
+  return {
+    invoiceNo,
+    date: input.date,
+    vehicleId: input.vehicleId,
+    customerId,
+    office: !customerId,
+    supplierId: supplier.id,
+    supplierName: before && before.supplierId === supplier.id ? before.supplierName : supplier.name,
+    serviceKm: Number(input.serviceKm),
+    taxType: input.taxType,
+    taxRate: Number(input.taxRate),
+    items,
+    remarks,
+    attachments: before?.attachments ?? [],
+  }
+}
+
+/**
+ * Bill files live in Supabase Storage (private bucket maintenance-bills): on the shared database only. A browser-only
+ * workspace has no file storage, so it records no attachment.
+ */
+function assertFileStorage() {
+  if (!requestScope()) throw new Error("Bill files are kept in the shared database's file storage — not available in this browser-only workspace.")
+}
+/** Writes a bill's file list without changing the bill itself (no version bump, no bill event: the file has its own). */
+function setAttachments(invoiceId: string, attachments: MaintenanceAttachment[]) {
+  writeCollection("maintenance_invoices", readCollection("maintenance_invoices").map((x) => (x.id === invoiceId ? { ...x, attachments } : x)))
+}
+async function maintenanceInvoiceOf(id: string) {
+  const x = await maintenanceInvoices.get(id)
+  if (!x) throw new NotFoundError("Maintenance invoice", id)
+  return x
+}
+
 /* ------------------------------------------------------------------ Diesel tanker */
 
 /** Every tanker's stock records as stored, with `patch` applied (the would-be state after a change). */
@@ -1246,6 +1368,9 @@ const meta = {
     recordDate: a.date,
   }),
   tyreMaster: (m: TyreMaster) => ({ module: "Tyre", recordType: TYRE_MASTER_LABEL[m.kind].one, recordId: m.id, label: m.name, recordDate: null }),
+  maintenanceMaster: (m: MaintenanceMaster) => ({ module: "Maintenance", recordType: m.kind === "SUPPLIER" ? "Maintenance supplier" : "Maintenance item", recordId: m.id, label: m.name, recordDate: null }),
+  maintenanceInvoice: (x: MaintenanceInvoice) => ({ module: "Maintenance", recordType: "Maintenance invoice", recordId: x.id, label: `${x.supplierName} · invoice ${x.invoiceNo} · ${regNo(x.vehicleId)} · ${formatDate(x.date)} · ${formatINR(maintenanceTotalsOf(x).total)}`, recordDate: x.date }),
+  maintenanceAttachment: (x: MaintenanceInvoice, a: MaintenanceAttachment) => ({ module: "Maintenance", recordType: "Maintenance attachment", recordId: a.id, label: `${a.fileName} · invoice ${x.invoiceNo} · ${regNo(x.vehicleId)}`, recordDate: x.date }),
   industrial: (x: IndustrialSupply) => ({ module: "Diesel", recordType: "Industrial supply", recordId: x.id, label: `${customerName(x.customerId)} · ${formatDate(x.date)} · ${L(x.litres)} @ ${formatINR(x.rate)} · ${x.purpose} · from ${(x.allocations ?? []).map((a) => `${tankerName(a.tankerId)} ${L(a.litres)}`).join(" + ")}`, recordDate: x.date }),
   adjustment: (a: TankerAdjustment) => ({ module: "Diesel Tanker", recordType: "Tanker stock adjustment", recordId: a.id, label: `${tankerName(a.tankerId)} · ${formatDate(a.date)} · ${a.litres > 0 ? "+" : "−"}${L(Math.abs(a.litres))}`, recordDate: a.date }),
   payment: (p: Payment) => {
@@ -3475,6 +3600,134 @@ export const api = {
       }),
   },
 
+  /**
+   * Maintenance → Lists: suppliers / workshops and maintenance items. Added from the bill form or Lists (`create`), renamed
+   * and archived / restored (`edit`); never deleted. A rename never changes a saved bill (it keeps the name it was saved with).
+   */
+  maintenanceMasters: {
+    list: async () => {
+      await latency()
+      assertMaintenanceView()
+      return maintenanceMasters.list()
+    },
+    create: (input: { kind: MaintenanceMasterKind; name: string }) =>
+      tx(async () => {
+        assertCan("maintenance", "create")
+        const name = checkMaintenanceMaster(input.kind, input.name)
+        const after = await maintenanceMasters.create({ kind: input.kind, name, status: "ACTIVE" })
+        audit({ action: "CREATED", ...meta.maintenanceMaster(after), after })
+        return after
+      }),
+    update: (id: string, input: { name: string }) =>
+      tx(async () => {
+        assertCan("maintenance", "edit")
+        const before = await maintenanceMasters.get(id)
+        if (!before) throw new NotFoundError("Maintenance list entry", id)
+        const after = await maintenanceMasters.update(id, { name: checkMaintenanceMaster(before.kind, input.name, id) })
+        audit({ action: "UPDATED", ...meta.maintenanceMaster(after), before, after })
+        return after
+      }),
+    archive: (id: string) => setMaintenanceMasterStatus(id, "ARCHIVED"),
+    restore: (id: string) => setMaintenanceMasterStatus(id, "ACTIVE"),
+  },
+
+  /**
+   * Vehicle Service → Maintenance bills (owner, 2 Dec 2026; released 4 Dec 2026): create, view, edit and delete — no
+   * archive. View / create / edit: Dev, the Owner, the Employee and EMP 1; delete: the Owner and Dev, with a reason (the
+   * DELETED event keeps the whole bill; its items and file records go with it and its files are queued for removal
+   * from Storage). Month lock on the old and new date (Monthly Sheet Lock). A change of date, vehicle, company,
+   * supplier, invoice number, Service KM, tax or items needs a reason. Not restorable from the Audit Log (its files are gone).
+   */
+  maintenance: {
+    list: async () => {
+      await latency()
+      assertMaintenanceView()
+      return maintenanceInvoices.list()
+    },
+    create: (input: MaintenanceInvoiceInput) =>
+      tx(async () => {
+        assertCan("maintenance", "create")
+        const data = checkMaintenanceInvoice(input)
+        assertMonthEditable(data.date)
+        const after = await maintenanceInvoices.create(data)
+        audit({ action: "CREATED", ...meta.maintenanceInvoice(after), after })
+        return after
+      }),
+    update: (id: string, input: MaintenanceInvoiceInput, reason?: string) =>
+      tx(async () => {
+        assertCan("maintenance", "edit")
+        const before = await maintenanceInvoiceOf(id)
+        assertMonthEditable(before.date)
+        const data = checkMaintenanceInvoice(input, before)
+        assertMonthEditable(data.date)
+        const changed = maintenanceChanges(before, data)
+        if (changed.length && deletionReasonError(reason, "correcting")) throw new Error(`Enter the reason for changing the ${changed.join(", ")} (at least 3 characters).`)
+        const after = await maintenanceInvoices.update(id, data)
+        audit({ action: "UPDATED", ...meta.maintenanceInvoice(after), before, after, reason: reason?.trim() || undefined })
+        return after
+      }),
+    /** Permanent deletion — the Owner and Dev only, with a reason. Its items and file records go with it. */
+    remove: (id: string, reason: string) =>
+      tx(async () => {
+        assertCan("maintenance", "delete")
+        assertReason(reason)
+        const before = await maintenanceInvoices.get(id)
+        if (!before) return
+        assertMonthEditable(before.date)
+        await maintenanceInvoices.remove(id)
+        const files = before.attachments.length
+        audit({ action: "DELETED", ...meta.maintenanceInvoice(before), before, reason: reason.trim(), note: files ? `${files} bill file${files === 1 ? "" : "s"} queued for removal from storage` : undefined })
+      }),
+    /**
+     * Step 1 of adding a bill file (create or edit; shared database): its record, PENDING, at a path built from ids. The
+     * browser then uploads the file there (Storage lets only this account, for 24 h) and calls `confirmAttachment`.
+     */
+    addAttachment: (invoiceId: string, file: { fileName: string; mimeType: string; sizeBytes: number }) =>
+      tx(async () => {
+        if (!can(currentRole(), "maintenance", "create") && !can(currentRole(), "maintenance", "edit")) throw new PermissionError("Your role can't add bill files.")
+        assertFileStorage()
+        const x = await maintenanceInvoiceOf(invoiceId)
+        assertMonthEditable(x.date)
+        const name = typeof file?.fileName === "string" ? file.fileName.trim() : ""
+        if (!name || name.length > 255) throw new Error("The file needs a name of at most 255 characters.")
+        const problem = attachmentProblem({ name, type: String(file.mimeType), size: Number(file.sizeBytes) }, x.attachments.length)
+        if (problem) throw new Error(`${name}: ${problem}`)
+        if (x.attachments.length >= MAX_MAINTENANCE_FILES) throw new Error(`At most ${MAX_MAINTENANCE_FILES} files per invoice`)
+        const id = newId("mna")
+        const mimeType = file.mimeType as MaintenanceAttachment["mimeType"]
+        const a: MaintenanceAttachment = { id, fileName: name, mimeType, sizeBytes: Number(file.sizeBytes), storagePath: attachmentPath(x.id, id, mimeType), status: "PENDING", createdAt: new Date().toISOString() }
+        setAttachments(x.id, [...x.attachments, a])
+        audit({ action: "CREATED", ...meta.maintenanceAttachment(x, a), after: a })
+        return a
+      }),
+    /** Step 3: the file is in Storage — STORED (the database checks the object, its size and type, and the uploader). */
+    confirmAttachment: (invoiceId: string, attachmentId: string) =>
+      tx(async () => {
+        if (!can(currentRole(), "maintenance", "create") && !can(currentRole(), "maintenance", "edit")) throw new PermissionError("Your role can't add bill files.")
+        assertFileStorage()
+        const x = await maintenanceInvoiceOf(invoiceId)
+        const before = x.attachments.find((a) => a.id === attachmentId)
+        if (!before) throw new NotFoundError("Bill file", attachmentId)
+        if (before.status === "STORED") return before
+        const after: MaintenanceAttachment = { ...before, status: "STORED" }
+        setAttachments(x.id, x.attachments.map((a) => (a.id === attachmentId ? after : a)))
+        audit({ action: "UPDATED", ...meta.maintenanceAttachment(x, after), before, after })
+        return after
+      }),
+    /** Removing one file is a deletion: the Owner and Dev only, with a reason; the file is queued for removal from Storage. */
+    removeAttachment: (invoiceId: string, attachmentId: string, reason: string) =>
+      tx(async () => {
+        assertCan("maintenance", "delete")
+        assertReason(reason)
+        const x = await maintenanceInvoiceOf(invoiceId)
+        assertMonthEditable(x.date)
+        const before = x.attachments.find((a) => a.id === attachmentId)
+        if (!before) return
+        setAttachments(x.id, x.attachments.filter((a) => a.id !== attachmentId))
+        audit({ action: "DELETED", ...meta.maintenanceAttachment(x, before), before, reason: reason.trim(), note: "The file is queued for removal from storage" })
+      }),
+  },
+
   adblueVehicles: {
     list: async () => {
       const ids = new Set((await adblue.list()).map((e) => e.vehicleId))
@@ -4075,7 +4328,7 @@ export const api = {
      */
     async businessData(): Promise<BusinessData> {
       if (!canExportBusinessCsv(currentRole())) throw new PermissionError("Only the Owner or Dev can export the business data (CSV).")
-      const [settings, customers, vehicles, drivers, assignments, trips, diesel, fuelStations, tankers, tankerLoads, tankerDispenses, tankerTransfers, tankerAdjustments, industrialSupplies, adblue, adbluePurchases, adblueVendors, adbluePayments, tyreMasters, tyreInvoices, tyrePayments, expenses, brokers, brokerAllocations, expenseMonthLocks, invoices, payments, monthLocks] =
+      const [settings, customers, vehicles, drivers, assignments, trips, diesel, fuelStations, tankers, tankerLoads, tankerDispenses, tankerTransfers, tankerAdjustments, industrialSupplies, adblue, adbluePurchases, adblueVendors, adbluePayments, tyreMasters, tyreInvoices, tyrePayments, maintenanceMasters, maintenanceInvoices, expenses, brokers, brokerAllocations, expenseMonthLocks, invoices, payments, monthLocks] =
         await Promise.all([
           api.settings.get(),
           api.customers.list(),
@@ -4098,6 +4351,8 @@ export const api = {
           api.tyreMasters.list(),
           api.tyreInvoices.list(),
           api.tyrePayments.list(),
+          api.maintenanceMasters.list(),
+          api.maintenance.list(),
           api.expenses.list(),
           api.brokers.list(),
           api.brokerAllocations.list(),
@@ -4106,7 +4361,7 @@ export const api = {
           api.payments.list(),
           api.monthLocks.list(),
         ])
-      return { settings, customers, vehicles, drivers, assignments, trips, diesel, fuelStations, tankers, tankerLoads, tankerDispenses, tankerTransfers, tankerAdjustments, industrialSupplies, adblue, adbluePurchases, adblueVendors, adbluePayments, tyreMasters, tyreInvoices, tyrePayments, expenses, brokers, brokerAllocations, expenseMonthLocks, invoices, payments, monthLocks }
+      return { settings, customers, vehicles, drivers, assignments, trips, diesel, fuelStations, tankers, tankerLoads, tankerDispenses, tankerTransfers, tankerAdjustments, industrialSupplies, adblue, adbluePurchases, adblueVendors, adbluePayments, tyreMasters, tyreInvoices, tyrePayments, maintenanceMasters, maintenanceInvoices, expenses, brokers, brokerAllocations, expenseMonthLocks, invoices, payments, monthLocks }
     },
     async exportBackup(): Promise<BackupFile> {
       await latency()

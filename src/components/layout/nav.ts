@@ -61,8 +61,8 @@ export const NAV_ITEMS: NavItem[] = [
   { title: "AdBlue", href: "/adblue", icon: Droplets, resource: "adblue", group: "Fuel" },
   // Vehicle Service (renamed from "Tyre Data", owner 2 Dec 2026). Tyre (owner, 17 Nov 2026): tyre / repair invoices.
   { title: "Tyre", href: "/tyre", icon: CircleDot, resource: "tyres", group: "Vehicle Service" },
-  // Maintenance (owner, 2 Dec 2026): permission `maintenance` — Dev only for now (UNRELEASED in permissions.ts, owner 3 Dec
-  // 2026); every other role neither sees nor opens it. Under More on phones.
+  // Maintenance (owner, 2 Dec 2026): permission `maintenance` — Dev, the Owner, the Employee and EMP 1 (owner, 4 Dec 2026),
+  // never the AdBlue profiles. Under More on phones.
   { title: "Maintenance", href: "/maintenance", icon: Wrench, resource: "maintenance", group: "Vehicle Service", tab: false },
   // Expense (owner, 25 Nov 2026). Permission `expenses`: Dev, the Owner (28 Nov 2026) and EMP 1 without Insurance
   // (UNRELEASED_ROLES, HIDDEN_EXPENSE_SECTIONS in permissions.ts) — never the Employee.

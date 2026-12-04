@@ -167,15 +167,18 @@ type StoredPeriod = AssignmentPeriod & { id: string }
 
 /** What a transfer or a start-date correction must never move: entries reported by assignment, and trips shown by assignment. */
 export interface AttributedRecords {
-  /** Diesel and AdBlue entries: reported under the customer assigned on their date (`resolveCustomers`). */
-  entries: (Dated & { kind: "diesel" | "AdBlue"; litres?: number })[]
+  /**
+   * Diesel and AdBlue entries: reported under the customer assigned on their date (`resolveCustomers`). Maintenance bills
+   * (4 Dec 2026): stamped with that customer when saved, and checked against it by the database.
+   */
+  entries: (Dated & { kind: "diesel" | "AdBlue" | "Maintenance"; litres?: number })[]
   /** Trips keep their own customer; the Diesel customer page lists one only while no other customer's assignment covers it. */
   trips: (Dated & { tripNo?: string })[]
 }
 
 /** The first record a timeline change would move (oldest first), and how many more it would. */
 export type MovedRecord =
-  | { kind: "MOVES_ENTRY"; record: "diesel" | "AdBlue"; date: string; litres?: number; from: string | null; to: string | null; more: number }
+  | { kind: "MOVES_ENTRY"; record: "diesel" | "AdBlue" | "Maintenance"; date: string; litres?: number; from: string | null; to: string | null; more: number }
   | { kind: "MOVES_TRIP"; date: string; tripNo?: string; customerId: string | null; more: number }
 
 /** Why the correction can't be made — the first problem, with what's needed to explain it. */

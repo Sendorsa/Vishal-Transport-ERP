@@ -70,7 +70,7 @@ assignment on its date, tanker fills saved without a rate at the tanker's averag
   document alerts, drivers, trips), `fuel/` (diesel entries, fuel stations and their monthly ledger, tankers and their
   monthly ledger, loads, outside dispenses, transfers & adjustments, industrial supply and its tankers), `adblue/`
   (entries, purchases, vendors' accounts, payments and allocations), `vehicle-service/` (tyre invoices, invoice lines,
-  payments, allocations, masters), `expense/` (Road Tax, Insurance, Fitness, Fines, broker bills, payments, allocations,
+  payments, allocations, masters; Maintenance bills, bill items, bill files and lists), `expense/` (Road Tax, Insurance, Fitness, Fines, broker bills, payments, allocations,
   accounts), `finance/` (invoices, invoice lines, payments, receipt allocations), `settings/` (companies, vehicle types,
   payment categories, tax settings, month locks); `_contents.csv` lists every file, its module and row count;
   `_README.txt` the conventions and what isn't included.
@@ -83,7 +83,8 @@ assignment on its date, tanker fills saved without a rate at the tanker's averag
 - **Format:** the app's CSV convention (`src/lib/csv.ts`: RFC 4180 quoting, plain numbers, no ₹ or thousands
   separators), UTF-8 with a byte-order mark; dates `YYYY-MM-DD`, months `YYYY-MM`, times marked (UTC) in ISO 8601 UTC.
 - **Not included** (named in `_README.txt`): the audit trail, accounts / roles / customer access, Expense import batches,
-  the internal "Diesel Tanker" fuel source, Maintenance (paused, demo data only), Supabase Auth / Storage / schema objects.
+  the internal "Diesel Tanker" fuel source, Maintenance bill file contents (listed, kept in Storage), Supabase Auth /
+  Storage / schema objects.
 - `npm run check:business-export` checks it against the ERP (labels, completeness, values, totals, restricted roles,
   20,000+ fills). **For reading and analysis — restore uses the JSON file.** Limits: stored ZIP up to 4 GB. Excel may
   show long numbers in scientific notation; import with Data → From Text/CSV to keep text as text.
@@ -124,10 +125,12 @@ Without the Auth dump: restore the accounts as INVITED (no `user_id`) and let ea
 
 ## 5. Storage files
 
-As of 4 Dec 2026 no application code uploads to Storage. The backup's `storage` list names every bucket and object. If
-any object is listed: download each bucket (Dashboard → Storage, or `supabase storage cp -r ss:///<bucket> ./<bucket>
---experimental --linked`) into a folder next to the JSON file, and check the object count and sizes against the list.
-**Not verified** (no local Storage API). Maintenance bills (bucket `maintenance-bills`, once applied) are such files.
+Since 4 Dec 2026 the app uploads Maintenance bill files to the private bucket `maintenance-bills` (once migrations
+20261202000100 / 0200 are applied). The backup's `storage` list names every bucket and object, and
+`ops.maintenance_attachments` names each bill file's path. Download each bucket (Dashboard → Storage, or
+`supabase storage cp -r ss:///<bucket> ./<bucket> --experimental --linked`) into a folder next to the JSON file, and
+check the object count and sizes against the list. **Not verified** (no local Storage API). A deleted bill's or removed
+file's object leaves the bucket through the file-cleanup queue (`ops.maintenance_storage_purges`, never deleted).
 
 ## Restore (local, disposable database only)
 

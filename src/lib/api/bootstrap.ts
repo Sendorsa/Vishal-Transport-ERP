@@ -171,6 +171,11 @@ export function parseBackup(raw: unknown): BackupFile {
     missing(`tyre payment ${p.id}`, ids.tyre_masters, p.supplierId)
     for (const a of p.allocations ?? []) missing(`tyre payment ${p.id}`, ids.tyre_invoices, a.invoiceId)
   }
+  for (const x of c.maintenance_invoices ?? []) {
+    missing(`maintenance bill ${x.id}`, ids.vehicles, x.vehicleId)
+    missing(`maintenance bill ${x.id}`, ids.customers, x.customerId)
+    for (const m of [x.supplierId, ...(x.items ?? []).map((i) => i.itemId)]) missing(`maintenance bill ${x.id}`, ids.maintenance_masters, m)
+  }
   for (const p of c.adblue_payments ?? []) {
     missing(`AdBlue payment ${p.id}`, ids.adblue_vendors, p.vendorId)
     for (const a of p.allocations ?? []) missing(`AdBlue payment ${p.id}`, a.direct ? ids.adblue_entries : ids.adblue_purchases, a.purchaseId)

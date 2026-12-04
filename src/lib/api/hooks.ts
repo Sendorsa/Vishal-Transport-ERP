@@ -7,7 +7,7 @@
 import { useMemo } from "react"
 import { keepPreviousData, useMutation, useQueries, useQuery, useQueryClient, type UseQueryResult } from "@tanstack/react-query"
 import { toast } from "sonner"
-import { api } from "./client"
+import { api, isSharedBackend } from "./client"
 import { loadBusinessData } from "@/lib/backup/business-export"
 import { PossibleDuplicateError } from "./index"
 import { withVersions } from "@/lib/versions"
@@ -21,6 +21,8 @@ import type { InvoiceDraftInput } from "@/domain/invoicing"
 import type { PeriodPreset } from "@/domain/periods"
 import type { AuditSqlFilter } from "@/lib/server/erp/tables"
 import type { ExpenseInput } from "@/domain/expenses"
+import type { MaintenanceInvoiceInput } from "@/domain/maintenance"
+import type { MaintenanceMasterKind } from "@/lib/types"
 import type { CollectionKey, CompanyCode, CompanyScope, Customer, DieselEntry, Driver, EntityStatus, ExpenseSection, NewEntity, Payment, Settings, Vehicle } from "@/lib/types"
 import { enteredOrder, type DieselSummaryRow } from "@/domain/diesel"
 import type { AdBlueInput, AdBluePaymentInput, AdBluePurchaseInput, AdBlueVendorInput, IndustrialSupplyInput, TyreInvoiceInput, TyreMasterInput, TyrePaymentInput, TankerAdjustmentInput, TankerInput, TankerLoadInput, TankerTransferInput, TripInput } from "@/lib/api"
@@ -46,6 +48,8 @@ export const queryKeys = {
   tyre_masters: ["tyre_masters"] as const,
   tyre_invoices: ["tyre_invoices"] as const,
   tyre_payments: ["tyre_payments"] as const,
+  maintenance_masters: ["maintenance_masters"] as const,
+  maintenance_invoices: ["maintenance_invoices"] as const,
   expenses: ["expenses"] as const,
   brokers: ["brokers"] as const,
   expense_month_locks: ["expense_month_locks"] as const,
@@ -78,6 +82,7 @@ const MODULE_KEYS: Record<string, (keyof typeof queryKeys)[]> = {
   Settings: ["settings"],
   "Month Lock": ["month_locks"],
   Tyre: ["tyre_invoices", "tyre_masters", "tyre_payments"],
+  Maintenance: ["maintenance_invoices", "maintenance_masters"],
   Expense: ["expenses", "brokers", "expense_month_locks", "expense_import_batches", "broker_allocations"],
   // A data reset (DATA_RESET, e.g. the Production go-live reset script) can change every collection.
   System: Object.keys(queryKeys) as (keyof typeof queryKeys)[],
@@ -876,6 +881,119 @@ export function useDeleteTyrePayment() {
 export function useDeleteTyreInvoice() {
   const invalidate = useInvalidate()
   return useMutation({ mutationFn: ({ id, reason, version }: { id: string; reason: string; version?: string }) => v(id, version, () => api.tyreInvoices.remove(id, reason)), onSuccess: () => invalidate("tyre_invoices"), onError })
+}
+
+/* ------------------------------------------------------------------ Vehicle Service → Maintenance (owner, 2 / 4 Dec 2026) */
+
+/** Only for roles with Maintenance (Dev, Owner, Employee, EMP 1) — the API refuses the AdBlue profiles. */
+export function useMaintenanceInvoices() {
+  const can = useCan()
+  return useQuery({ queryKey: queryKeys.maintenance_invoices, queryFn: () => api.maintenance.list(), enabled: can("maintenance") })
+}
+export function useMaintenanceMasters() {
+  const can = useCan()
+  return useQuery({ queryKey: queryKeys.maintenance_masters, queryFn: () => api.maintenanceMasters.list(), enabled: can("maintenance") })
+}
+
+/** Add (no id) or edit (id, reason for a financial change) a bill with its item lines — one transaction. */
+export function useSaveMaintenanceInvoice() {
+  const invalidate = useInvalidate()
+  return useMutation({
+    mutationFn: ({ id, data, reason, version }: { id?: string; data: MaintenanceInvoiceInput; reason?: string; version?: string }) => v(id, version, () => (id ? api.maintenance.update(id, data, reason) : api.maintenance.create(data))),
+    onSuccess: () => invalidate("maintenance_invoices"),
+    onError,
+  })
+}
+
+/**
+ * Bill files removed from the database (a deleted bill, a removed file) or never finished are removed from Storage by
+ * the server as the signed-in user (POST /api/erp/maintenance-files): only the Owner / Dev may (Storage rules); for
+ * others it only expires unfinished uploads. Harmless to repeat; a failure is retried by the next pass.
+ */
+export async function cleanupMaintenanceFiles(): Promise<{ removed: number; pending: number } | null> {
+  if (!isSharedBackend) return null
+  const res = await fetch("/api/erp/maintenance-files", { method: "POST", cache: "no-store" })
+  return res.ok ? ((await res.json()) as { removed: number; pending: number }) : null
+}
+
+/** Permanent deletion of a bill (Owner / Dev, with a reason): its items and file records go; its files leave Storage. */
+export function useDeleteMaintenanceInvoice() {
+  const invalidate = useInvalidate()
+  return useMutation({
+    mutationFn: async ({ id, reason, version }: { id: string; reason: string; version?: string }) => {
+      await v(id, version, () => api.maintenance.remove(id, reason))
+      await cleanupMaintenanceFiles().catch(() => null) // queued in the database; a failed pass is retried later
+    },
+    onSuccess: () => invalidate("maintenance_invoices"),
+    onError,
+  })
+}
+
+/**
+ * Adds files to a saved bill, one by one: the API records each (PENDING, its path built from ids), the browser uploads it
+ * straight to the private bucket with the user's own session (Storage rules: only this account, for 24 h, never
+ * overwritten), then the API confirms it (the database checks the stored object). A file that fails stays unfinished and
+ * is removed automatically after 24 hours. Returns the names that failed, with why.
+ */
+export function useAddMaintenanceFiles() {
+  const invalidate = useInvalidate()
+  return useMutation({
+    mutationFn: async ({ invoiceId, files }: { invoiceId: string; files: File[] }) => {
+      const failed: string[] = []
+      if (!files.length) return failed
+      const storage = (await import("@/lib/supabase/client")).createClient().storage.from("maintenance-bills")
+      for (const file of files) {
+        try {
+          const a = await api.maintenance.addAttachment(invoiceId, { fileName: file.name, mimeType: file.type, sizeBytes: file.size })
+          const up = await storage.upload(a.storagePath, file, { upsert: false, contentType: a.mimeType })
+          if (up.error) throw new Error(up.error.message)
+          await api.maintenance.confirmAttachment(invoiceId, a.id)
+        } catch (e) {
+          failed.push(`${file.name} — ${e instanceof Error ? e.message : String(e)}`)
+        }
+      }
+      return failed
+    },
+    onSettled: () => invalidate("maintenance_invoices"),
+  })
+}
+
+/** A short-lived (5-minute) private link to a stored bill file — Storage checks the role's Maintenance access. */
+export async function maintenanceFileUrl(storagePath: string, download?: string) {
+  const { data, error } = await (await import("@/lib/supabase/client")).createClient().storage.from("maintenance-bills").createSignedUrl(storagePath, 300, download ? { download } : undefined)
+  if (error || !data) throw new Error(error?.message ?? "The file can't be opened right now.")
+  return data.signedUrl
+}
+
+/** Remove one file (Owner / Dev, with a reason): its record goes, the file leaves Storage. */
+export function useRemoveMaintenanceFile() {
+  const invalidate = useInvalidate()
+  return useMutation({
+    mutationFn: async ({ invoiceId, attachmentId, reason }: { invoiceId: string; attachmentId: string; reason: string }) => {
+      await api.maintenance.removeAttachment(invoiceId, attachmentId, reason)
+      await cleanupMaintenanceFiles().catch(() => null)
+    },
+    onSuccess: () => invalidate("maintenance_invoices"),
+    onError,
+  })
+}
+
+/** Add (no id) or rename (id) a supplier / workshop or maintenance item. */
+export function useSaveMaintenanceMaster() {
+  const invalidate = useInvalidate()
+  return useMutation({
+    mutationFn: ({ id, kind, name, version }: { id?: string; kind: MaintenanceMasterKind; name: string; version?: string }) => v(id, version, () => (id ? api.maintenanceMasters.update(id, { name }) : api.maintenanceMasters.create({ kind, name }))),
+    onSuccess: () => invalidate("maintenance_masters"),
+    onError,
+  })
+}
+export function useArchiveMaintenanceMaster() {
+  const invalidate = useInvalidate()
+  return useMutation({
+    mutationFn: ({ id, restore, version }: { id: string; restore?: boolean; version?: string }) => v(id, version, () => (restore ? api.maintenanceMasters.restore(id) : api.maintenanceMasters.archive(id))),
+    onSuccess: () => invalidate("maintenance_masters"),
+    onError,
+  })
 }
 
 /* ------------------------------------------------------------------ Expense (Phase 1: browser backend only) */

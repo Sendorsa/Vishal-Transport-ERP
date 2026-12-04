@@ -1,73 +1,36 @@
 /**
- * Tyre Data → Maintenance (GUI prototype, owner 2 Dec 2026). Pure rules and figures of a maintenance invoice: one
- * workshop bill for one vehicle, with item lines (a description and a price each), one tax type and tax rate for the
- * whole invoice, one Service KM reading. Shared by the screens now and by the real API later — nothing here stores data.
+ * Vehicle Service → Maintenance (owner, 2 Dec 2026; released 4 Dec 2026). Pure rules and figures of a maintenance bill:
+ * one workshop invoice for one vehicle, with item lines (a description and a price each), one tax type and tax rate for
+ * the whole invoice, one Service KM reading. Shared by the screens and the API — nothing here stores data.
  *
  *   Base   = Σ item prices
  *   Tax    = round2(Base × rate / 100) — SGST + CGST: split in half (calculateTax, as Tyre); IGST: all of it
  *   Total  = Base + Tax
+ *
+ * Bills are created, viewed, edited and deleted — never archived (owner, 4 Dec 2026). Deleting one (Owner / Dev, with a
+ * reason) removes its items and attachments; its files are queued for removal from Storage.
  */
 import { calculateTax } from "@/domain/pricing"
 import { masterKey } from "@/domain/tyre"
 import { round2 } from "@/lib/format"
+import type { MaintenanceAttachment, MaintenanceInvoice, MaintenanceTaxType } from "@/lib/types"
 
-export type MaintenanceTaxType = "CGST_SGST" | "IGST"
-export type MaintenanceMasterKind = "SUPPLIER" | "ITEM"
+export type { MaintenanceAttachment, MaintenanceInvoice, MaintenanceLine, MaintenanceMaster, MaintenanceMasterKind, MaintenanceTaxType } from "@/lib/types"
 
-export interface MaintenanceMaster {
-  id: string
-  kind: MaintenanceMasterKind
-  name: string
-  status: "ACTIVE" | "ARCHIVED"
-}
-
-export interface MaintenanceLine {
-  id: string
-  itemId: string
-  /** The item's name when it was chosen — kept when the list entry is renamed or archived. */
-  itemName: string
-  price: number
-}
-
-export interface MaintenanceAttachment {
-  id: string
-  fileName: string
-  mimeType: "image/jpeg" | "image/png" | "application/pdf"
-  sizeBytes: number
-  /** Prototype only: a local object URL (or a generated sample). The real module will use private, short-lived links. */
-  url: string
-  addedAt: string
-}
-
-/**
- * ACTIVE: in the register, the Monthly Sheet and every total. ARCHIVED (owner, 2 Dec 2026): out of all of them, but kept
- * whole — its items, amounts and attachments never change — and restorable. Permanent deletion is separate (Owner / Dev).
- */
-export type MaintenanceInvoiceStatus = "ACTIVE" | "ARCHIVED"
-
-export interface MaintenanceInvoice {
-  id: string
+/** What the API saves for a bill (the form's values); the company, names and line ids are set by the API. */
+export interface MaintenanceInvoiceInput {
   invoiceNo: string
   date: string
   vehicleId: string
-  /** The vehicle's customer on `date`; null exactly when `office`. */
-  customerId: string | null
-  office: boolean
+  /** "Office / No Customer", chosen explicitly — only for a vehicle with no customer on `date`. */
+  office?: boolean
   supplierId: string
-  /** The supplier's name when it was chosen — kept when the list entry is renamed or archived. */
-  supplierName: string
   serviceKm: number
   taxType: MaintenanceTaxType
   taxRate: number
-  items: MaintenanceLine[]
-  remarks: string
-  attachments: MaintenanceAttachment[]
-  status: MaintenanceInvoiceStatus
-  /** When and why it was archived (null while active). The database keeps the reason on the ARCHIVED audit event. */
-  archivedAt: string | null
-  archiveReason: string | null
-  createdAt: string
-  updatedAt: string
+  /** `id` = a saved line kept by an edit (its stored item name stays unless the item changes). */
+  items: { id?: string; itemId: string; price: number }[]
+  remarks?: string
 }
 
 export const OFFICE_LABEL = "Office / No Customer"
@@ -75,7 +38,6 @@ export const TAX_TYPE_LABEL: Record<MaintenanceTaxType, string> = { CGST_SGST: "
 export const ATTACHMENT_TYPES = ["image/jpeg", "image/png", "application/pdf"] as const
 export const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
 export const MAX_ATTACHMENTS = 10
-export const EDIT_REASON_MIN = 3
 
 export interface MaintenanceTotals {
   base: number
@@ -175,47 +137,17 @@ export function financialChanges(
   return out
 }
 
-/* ------------------------------------------------------------------ archive, restore, permanent deletion */
-
-/** Why an archive / restore / permanent-deletion reason is refused (null when fine): trimmed, at least 3 characters. */
-export function statusReasonProblem(reason: string | null | undefined, what: "archiving" | "restoring" | "deleting"): string | null {
-  const r = reason?.trim() ?? ""
-  if (!r) return `Enter the reason for ${what} this invoice.`
-  if (r.length < EDIT_REASON_MIN) return `The reason must be at least ${EDIT_REASON_MIN} characters.`
-  return null
-}
-
-/** Archive: only the status (and when / why) changes — never the invoice's data, items or attachments. */
-export function archiveInvoice(inv: MaintenanceInvoice, reason: string, at: string): MaintenanceInvoice {
-  if (inv.status === "ARCHIVED") throw new Error(`Invoice ${inv.invoiceNo} is already archived.`)
-  const problem = statusReasonProblem(reason, "archiving")
-  if (problem) throw new Error(problem)
-  return { ...inv, status: "ARCHIVED", archivedAt: at, archiveReason: reason.trim(), updatedAt: at }
-}
-
-/** Restore: back to the register exactly as it was — again only the status changes. */
-export function restoreInvoice(inv: MaintenanceInvoice, reason: string, at: string): MaintenanceInvoice {
-  if (inv.status !== "ARCHIVED") throw new Error(`Invoice ${inv.invoiceNo} is not archived.`)
-  const problem = statusReasonProblem(reason, "restoring")
-  if (problem) throw new Error(problem)
-  return { ...inv, status: "ACTIVE", archivedAt: null, archiveReason: null, updatedAt: at }
-}
+/* ------------------------------------------------------------------ what a role may do with a bill */
 
 /**
- * Which invoice actions a role is offered (the screens show exactly these; the prototype store and the database refuse the
- * rest). Edit, archive and restore need `edit` (Dev, Owner, Employee, EMP 1); permanent deletion `delete` (Owner / Dev).
- * An archived invoice is never edited and its attachments never removed — restore it first.
+ * The bill actions a role is offered (the screens show exactly these; the API, RLS and Storage rules refuse the rest):
+ * edit and add files — `edit` (Dev, Owner, Employee, EMP 1); delete a bill or remove a file — `delete` (Owner / Dev).
  */
-export function invoiceActions(inv: Pick<MaintenanceInvoice, "status">, can: (action: "edit" | "delete") => boolean) {
-  const archived = inv.status === "ARCHIVED"
-  return {
-    edit: can("edit") && !archived,
-    archive: can("edit") && !archived,
-    restore: can("edit") && archived,
-    delete: can("delete"),
-    removeAttachment: can("delete") && !archived,
-  }
-}
+export const invoiceActions = (can: (action: "edit" | "delete") => boolean) => ({ edit: can("edit"), delete: can("delete"), removeAttachment: can("delete") })
+
+/** A file's extension from its type (the Storage path's), JPG / PNG / PDF only. */
+export const attachmentExt = (mimeType: MaintenanceAttachment["mimeType"]) => (mimeType === "application/pdf" ? "pdf" : mimeType === "image/png" ? "png" : "jpg")
+export const attachmentPath = (invoiceId: string, attachmentId: string, mimeType: MaintenanceAttachment["mimeType"]) => `invoices/${invoiceId}/${attachmentId}.${attachmentExt(mimeType)}`
 
 /* ------------------------------------------------------------------ register and Monthly Sheet */
 
@@ -258,12 +190,8 @@ export function matches(v: MaintenanceView, f: MaintenanceFilters): boolean {
   return true
 }
 
-/** One month's ACTIVE invoices ("yyyy-MM") that pass the filters — archived ones are in no register, sheet or total. */
-export const monthInvoices = (views: MaintenanceView[], month: string, f: MaintenanceFilters) => views.filter((v) => v.status !== "ARCHIVED" && v.date.startsWith(month) && matches(v, f))
-
-/** Every archived invoice (any month) that passes the filters: newest invoice date first, then the latest entered. */
-export const archivedInvoices = (views: MaintenanceView[], f: MaintenanceFilters) =>
-  views.filter((v) => v.status === "ARCHIVED" && matches(v, f)).sort((a, b) => b.date.localeCompare(a.date) || b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id))
+/** One month's invoices ("yyyy-MM") that pass the filters — the register, the Monthly Sheet and every total. */
+export const monthInvoices = (views: MaintenanceView[], month: string, f: MaintenanceFilters) => views.filter((v) => v.date.startsWith(month) && matches(v, f))
 
 export interface SpendRow extends MaintenanceTotals {
   key: string

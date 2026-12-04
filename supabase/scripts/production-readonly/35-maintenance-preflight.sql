@@ -87,10 +87,7 @@ from (values
   (20, 'INFO', 'triggers on the Storage tables (a "protect delete" one blocks SQL deletes of files)', '',
       (select coalesce(string_agg(c.relname || '.' || t.tgname, ', ' order by c.relname, t.tgname), 'none')
        from pg_trigger t join pg_class c on c.oid = t.tgrelid join pg_namespace n on n.oid = c.relnamespace where n.nspname = 'storage' and not t.tgisinternal)),
-  -- Maintenance is Dev only (owner, 3 Dec 2026): it gets no permission row, so a role holding '*' would get it.
-  (21, 'CHECK', 'only DEV holds ''*'' (Maintenance is Dev only without any permission row)', 'DEV',
-      (select coalesce(string_agg(role::text, ', ' order by role::text), 'none') from core.role_permissions where permission = '*')),
-  (22, 'CHECK', 'change polling (private.changed_modules) in the form the migration wraps', 'yes',
+  (21, 'CHECK', 'change polling (private.changed_modules) in the form the migration wraps', 'yes',
       coalesce((select case when l.lanname = 'sql' and p.provolatile = 's' and p.prosecdef and p.proretset and p.proconfig = array['search_path=""']
                              and p.prosrc not like '%Maintenance%' and p.prosrc not like '%;%' then 'yes' else 'no' end
                 from pg_proc p join pg_language l on l.oid = p.prolang where p.oid = to_regprocedure('private.changed_modules(timestamp with time zone)')), 'missing'))

@@ -35,7 +35,7 @@ declare
   -- Children before parents (foreign keys). Tables with an "id" get one DELETED event per row; the child rows of a
   -- parent (periods, pricing, routes, lines, allocations) are covered by their parent's event.
   -- Maintenance is the exception: its invoices go FIRST and take their items and attachments with them (on delete
-  -- cascade) — an archived invoice's guards refuse a separate delete of its items or attachments (review, 3 Dec 2026).
+  -- cascade), each covered by its invoice's DELETED event; the attachments' files are queued for removal from Storage.
   audited constant text[] := array['finance.payments', 'billing.invoices', 'ops.trips', 'ops.tyre_payments', 'ops.tyre_invoices', 'ops.tyre_masters', 'ops.maintenance_invoices', 'ops.maintenance_masters', 'fuel.adblue_payments', 'fuel.adblue_entries', 'fuel.adblue_purchases', 'fuel.adblue_vendors',
     'fuel.diesel_entries', 'fuel.industrial_supplies', 'fuel.tanker_loads', 'fuel.tanker_transfers', 'fuel.tanker_adjustments', 'fuel.tankers', 'core.vehicles',
     'core.drivers', 'core.customers', 'fuel.fuel_stations'];

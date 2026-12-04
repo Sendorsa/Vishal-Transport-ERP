@@ -5,12 +5,13 @@
  * delete protection). Raw SQL as `authenticated` with each account's claims (RLS, triggers and deferred checks apply)
  * and as the database superuser (the SQL Editor). Never touches a real project.
  *   T-1  the migrations: preflight 35 / post-apply 36 / script 10, prerequisites, a second run, module_resource kept
- *   T-2  roles: view / add / edit for Dev, Owner, Employee, EMP 1; delete Owner / Dev only; AdBlue profiles nothing
- *   T-3  invoices and items: at least one item, base = Σ prices, item ids never move, name snapshots, archived lists
+ *   T-2  roles (owner, 4 Dec 2026), as migrated: view / add / edit for Dev, Owner, Employee, EMP 1; delete Owner / Dev
+ *        only; the AdBlue profiles nothing (tables, files, history, polling)
+ *   T-3  invoices and items: at least one item, base = Σ prices, item ids never move, name snapshots, archived list entries
  *   T-4  tax: generated CGST / SGST / IGST / total = calculateTax for random amounts and rates
  *   T-5  company from the vehicle's assignment on the invoice date
  *   T-6  month locks (as Tyre)
- *   T-7  archive and restore (reasons, nothing else changes, files untouched)
+ *   T-7  bills are never archived (no status); deletion: Owner / Dev only, with a reason, items and attachments with it
  *   T-8  attachments: types, size, path, limit 10, upload / confirm, Storage rules
  *   T-9  the file-cleanup queue: permanent deletion, expiry, claim / finish / retry, orphans, never deleted
  *   T-10 audit enforcement and reasons
@@ -146,16 +147,17 @@ async function main() {
     await noEmp1.close()
   }
   const db = await build(beforeMaintenance)
+  {
+    // Before M1 / M2 are applied (Production today), the app reads no Maintenance data instead of failing — so a vehicle
+    // transfer's check and the business CSV export keep working if the app is deployed first (tables.ts).
+    const { SPECS } = await import("@/lib/server/erp/tables")
+    const sql = (async (text: string, params?: unknown[]) => (await db.query(text, params ?? [])).rows) as never
+    for (const k of ["maintenance_masters", "maintenance_invoices"] as const) assert.deepEqual(await SPECS[k].load(sql, { extras: new Map() }), [], `${k}: none before the migration, no error`)
+  }
   const runScript = async (base: URL, f: string) => (await db.exec(read(base, f))).at(-1)!.rows as Check[]
   assert.deepEqual(stops(await runScript(RO, "35-maintenance-preflight.sql")), [], "35 preflight: every CHECK OK before the migrations")
   await assert.rejects(db.exec(read(MIG, M2)), /apply 20261202000100_maintenance_schema.sql first/, "M2 before M1 stops")
   await db.exec("rollback")
-  // A role other than DEV holding '*' would get Maintenance without any row: 35 and M1 stop.
-  await db.exec(`insert into core.role_permissions (role, permission) values ('OWNER', '*')`)
-  assert.ok(stops(await runScript(RO, "35-maintenance-preflight.sql")).some((x) => x.startsWith("21 ")), "35 says STOP when the Owner holds '*'")
-  await assert.rejects(db.exec(read(MIG, M1)), /a role other than DEV holds '\*'/, "M1 stops when another role holds '*'")
-  await db.exec("rollback")
-  await db.exec(`delete from core.role_permissions where role = 'OWNER' and permission = '*'`)
   // Storage must be fully readable by the role running the migrations (no row level security in its way): a role
   // without BYPASSRLS can't run M1 or M2, and the check function says no for it (review, 3 Dec 2026).
   await db.exec(`create role limited_runner nologin; grant usage on schema core, ops, private, storage, audit, expense to limited_runner;
@@ -190,7 +192,7 @@ async function main() {
   const post = await runScript(RO, "36-maintenance-post-apply.sql")
   assert.deepEqual(stops(post), [], "36 post-apply: every CHECK OK")
   assert.deepEqual(stops(await runScript(RO, "10-adblue-vendors-post-apply.sql")), [], "10: every deletable table classified (Maintenance: invoices / attachments Owner–Dev, items Owner–Dev + audited edit)")
-  assert.deepEqual(stops(await runScript(RO, "35-maintenance-preflight.sql")).map((s) => s.split(" ")[0]), ["11", "14", "15", "22"], "35 after applying: STOP only on module_resource / changed_modules already extended and on not applied yet")
+  assert.deepEqual(stops(await runScript(RO, "35-maintenance-preflight.sql")).map((s) => s.split(" ")[0]), ["11", "14", "15", "21"], "35 after applying: STOP only on module_resource / changed_modules already extended and on not applied yet")
 
   /* ---------------------------------------------------------------- accounts, customers, vehicles, assignments */
   await db.exec(`
@@ -222,47 +224,47 @@ async function main() {
   const one = async (text: string) => (await db.query(text)).rows[0] as Row
   const count = async (text: string) => Number(Object.values(await one(text))[0])
 
-  /* ================================================================ T-2 roles: as migrated, DEV ONLY (owner, 3 Dec 2026) */
+  /* ================================================================ T-2 roles, as migrated (owner, 4 Dec 2026) */
+  // Dev and the Owner: view / add / edit / delete; the Employee and EMP 1: view / add / edit, never delete; the AdBlue
+  // profiles: nothing — and the database agrees with the app (permissions.ts can()), action by action.
+  const MATRIX: Record<Who, { v: boolean; c: boolean; e: boolean; d: boolean }> = {
+    DEV: { v: true, c: true, e: true, d: true },
+    OWNER: { v: true, c: true, e: true, d: true },
+    EMP: { v: true, c: true, e: true, d: false },
+    EMP1: { v: true, c: true, e: true, d: false },
+    TATA: { v: false, c: false, e: false, d: false },
+    ADBLUE: { v: false, c: false, e: false, d: false },
+  }
   for (const k of KEYS) {
     const r = (await sqlAs(k, `select private.can('maintenance', 'view') v, private.can('maintenance', 'create') c, private.can('maintenance', 'edit') e, private.can('maintenance', 'delete') d`))[0]
-    const dev = k === "DEV"
-    assert.deepEqual(r, { v: dev, c: dev, e: dev, d: dev }, `${k}: maintenance view / create / edit / delete — Dev only`)
-    // The database and the app (permissions.ts can()) agree, action by action — for Maintenance and for Tyre.
+    assert.deepEqual(r, MATRIX[k], `${k}: maintenance view / create / edit / delete`)
     for (const resource of ["maintenance", "tyres"] as const)
       for (const action of ["view", "create", "edit", "delete"] as const) {
         const dbSays = (await sqlAs(k, `select private.can('${resource}', '${action}') x`))[0].x
         assert.equal(dbSays, appCan(ROLE[k] as Role, resource, action), `${k} ${resource}:${action} — database = app`)
       }
   }
-  assert.equal(await count(`select count(*) from core.role_permissions where permission like 'maintenance%'`), 0, "no Maintenance permission row")
-  // Dev works; nobody else reads, adds, sees its history or hears of it in the change polling.
+  assert.deepEqual((await db.query(`select role::text r, permission p from core.role_permissions where permission like 'maintenance%' order by 1`)).rows, [
+    { r: "EMP1", p: "maintenance:*" }, { r: "EMPLOYEE", p: "maintenance:*" }, { r: "OWNER", p: "maintenance:*" },
+  ], "the three Maintenance permission rows (Dev holds *)")
+  // The four Maintenance roles read and add; the AdBlue profiles read, add, see in the history or hear of nothing.
   await sqlAs("DEV", `insert into ops.maintenance_masters (id, kind, name) values ('sup_dev', 'SUPPLIER', 'Dev Workshop'); ${ev("CREATED", "Maintenance supplier", "sup_dev")}`)
-  assert.equal((await sqlAs("DEV", `select count(*)::int n from ops.maintenance_masters`))[0].n, 1, "Dev reads its list")
-  for (const k of ["OWNER", "EMP", "EMP1", "TATA", "ADBLUE"] as const) {
+  for (const k of ["DEV", "OWNER", "EMP", "EMP1"] as const) assert.equal((await sqlAs(k, `select count(*)::int n from ops.maintenance_masters`))[0].n, 1, `${k}: reads the lists`)
+  for (const k of ["TATA", "ADBLUE"] as const) {
     assert.equal((await sqlAs(k, `select count(*)::int n from ops.maintenance_masters`))[0].n, 0, `${k}: reads no Maintenance row`)
     await assert.rejects(sqlAs(k, `insert into ops.maintenance_masters (id, kind, name) values ('sup_${k}', 'SUPPLIER', 'Nope ${k}'); ${ev("CREATED", "Maintenance supplier", `sup_${k}`)}`), /row-level security|row level security/, `${k}: adds nothing`)
     assert.deepEqual(await sqlAs(k, `update ops.maintenance_masters set name = 'Renamed' where id = 'sup_dev' returning id`), [], `${k}: edits nothing`)
-    assert.equal((await sqlAs(k, `select count(*)::int n from audit.events where module = 'Maintenance'`))[0].n, 0, `${k}: no Maintenance history in the Audit Log`)
+    assert.equal((await sqlAs(k, `select count(*)::int n from audit.events where module = 'Maintenance'`))[0].n, 0, `${k}: no Maintenance history`)
     await assert.rejects(sqlAs(k, ev("UPDATED", "Maintenance invoice", "forged")), /row-level security|row level security/, `${k}: can't write a Maintenance audit event`)
     assert.ok(!(await sqlAs(k, `select m from private.changed_modules(now() - interval '1 hour') m`)).some((x) => x.m === "Maintenance"), `${k}: polling never names Maintenance`)
     await assert.rejects(sqlAs(k, `select private.maintenance_expire_pending()`), /Maintenance access is required/, `${k}: no upload expiry`)
-    await assert.rejects(sqlAs(k, `select * from private.maintenance_purge_claim(1)`), /can't remove maintenance files/, `${k}: no file cleanup`)
   }
-  assert.equal((await sqlAs("DEV", `select count(*)::int n from audit.events where module = 'Maintenance'`))[0].n, 1, "Dev sees the history")
-  assert.ok((await sqlAs("DEV", `select m from private.changed_modules(now() - interval '1 hour') m`)).some((x) => x.m === "Maintenance"), "…and polling names Maintenance to Dev")
-  assert.ok((await sqlAs("OWNER", `select m from private.changed_modules(now() - interval '1 hour') m`)).some((x) => x.m === "Customers"), "the Owner's polling otherwise unchanged")
-  assert.ok((await sqlAs<{ n: number }>("OWNER", `select count(*)::int n from audit.events where module <> 'Maintenance'`))[0].n > 0, "…and the rest of the Audit Log too")
-
-  /* ---------------------------------------------------------------- the future release, simulated in this test database */
-  // What releasing Maintenance to the Owner, the Employee and EMP 1 will add (a later migration — NOT part of M1): their
-  // `maintenance:*` rows. Every rule below is already written for that; the rest of this check exercises it (month locks,
-  // the item-delete guard, archive / restore by those roles…). Permanent deletion then stays the Owner's and Dev's.
-  await sqlAs(null, `insert into core.role_permissions (role, permission) values ('OWNER', 'maintenance:*'), ('EMPLOYEE', 'maintenance:*'), ('EMP1', 'maintenance:*')`)
-  for (const k of KEYS) {
-    const r = (await sqlAs(k, `select private.can('maintenance', 'view') v, private.can('maintenance', 'edit') e, private.can('maintenance', 'delete') d`))[0]
-    const business = ["DEV", "OWNER", "EMP", "EMP1"].includes(k)
-    assert.deepEqual(r, { v: business, e: business, d: k === "DEV" || k === "OWNER" }, `released: ${k} view / edit / delete`)
+  for (const k of ["EMP", "EMP1", "TATA", "ADBLUE"] as const) await assert.rejects(sqlAs(k, `select * from private.maintenance_purge_claim(1)`), /can't remove maintenance files/, `${k}: no file cleanup (delete)`)
+  for (const k of ["DEV", "OWNER", "EMP", "EMP1"] as const) {
+    assert.equal((await sqlAs(k, `select count(*)::int n from audit.events where module = 'Maintenance'`))[0].n, 1, `${k} sees the history`)
+    assert.ok((await sqlAs(k, `select m from private.changed_modules(now() - interval '1 hour') m`)).some((x) => x.m === "Maintenance"), `…and polling names Maintenance to ${k}`)
   }
+  assert.ok((await sqlAs("TATA", `select m from private.changed_modules(now() - interval '1 hour') m`)).every((x) => x.m !== "Maintenance"), "the AdBlue profiles' polling: never Maintenance")
 
   /* ================================================================ T-3 lists, invoices and items */
   // Lists: any Maintenance role adds and edits (each with its event); names unique (spaces / case ignored); never deleted.
@@ -282,10 +284,10 @@ async function main() {
   const I2: Item = { id: "li_2", itemId: "itm_2", name: "Engine oil change", price: 1499.99 }
   const inv1: Inv = { id: "mnt_1", no: "SE-1180", date: T, vehicle: "veh_1", customer: "cus_b", supplier: "sup_1", supplierName: "Balaji Electricals", items: [I1, I2] }
   await sqlAs("EMP", createInvoice(inv1))
-  const r1 = await one(`select base_amount, cgst, sgst, igst, total_amount, status from ops.maintenance_invoices where id = 'mnt_1'`)
+  const r1 = await one(`select base_amount, cgst, sgst, igst, total_amount from ops.maintenance_invoices where id = 'mnt_1'`)
   const t1 = calculateTax(9999.99, 18, true)
   assert.deepEqual({ ...r1, base_amount: Number(r1.base_amount), cgst: Number(r1.cgst), sgst: Number(r1.sgst), igst: Number(r1.igst), total_amount: Number(r1.total_amount) },
-    { base_amount: 9999.99, cgst: t1.cgst, sgst: t1.sgst, igst: 0, total_amount: t1.total, status: "ACTIVE" }, "Employee creates an invoice: base = Σ items, tax generated as calculateTax")
+    { base_amount: 9999.99, cgst: t1.cgst, sgst: t1.sgst, igst: 0, total_amount: t1.total }, "Employee creates an invoice: base = Σ items, tax generated as calculateTax")
   await assert.rejects(sqlAs("EMP", createInvoice({ ...inv1, id: "mnt_x", no: "X1", items: [] })), /at least one item/, "an invoice needs at least one item")
   await assert.rejects(sqlAs("EMP", createInvoice({ ...inv1, id: "mnt_x", no: "X1", items: [{ ...I1, id: "li_x" }], base: 9000 })), /add up to 8500.00 but its base amount is 9000.00/, "base amount = Σ item prices")
   await assert.rejects(sqlAs("EMP", createInvoice({ ...inv1, id: "mnt_x", no: "X1", supplierName: "Balaji Electrical Works", items: [{ ...I1, id: "li_x" }] })), /current name \("Balaji Electricals"\)/, "the supplier name must be the list entry's current name")
@@ -360,26 +362,18 @@ async function main() {
   await sqlAs("OWNER", `update ops.maintenance_invoices set remarks = 'Owner note' where id = 'co_1'; ${ev("UPDATED", "Maintenance invoice", "co_1")}`)
   assert.equal((await one(`select remarks from ops.maintenance_invoices where id = 'co_1'`)).remarks, "Owner note", "the Owner changes any month")
 
-  /* ================================================================ T-7 archive and restore */
-  await assert.rejects(sqlAs("EMP", `update ops.maintenance_invoices set status = 'ARCHIVED' where id = 'co_5'; ${ev("ARCHIVED", "Maintenance invoice", "co_5")}`), /reason .* ARCHIVED event/, "archiving needs a reason")
-  await assert.rejects(sqlAs("EMP", `update ops.maintenance_invoices set status = 'ARCHIVED', remarks = 'gone' where id = 'co_5'; ${ev("ARCHIVED", "Maintenance invoice", "co_5", { reason: "Duplicate bill" })}`), /changes nothing else/, "archiving changes only the status")
-  await sqlAs("EMP", `update ops.maintenance_invoices set status = 'ARCHIVED' where id = 'co_5'; ${ev("ARCHIVED", "Maintenance invoice", "co_5", { reason: "Duplicate bill" })}`)
-  await assert.rejects(sqlAs("EMP", `update ops.maintenance_invoices set remarks = 'x' where id = 'co_5'; ${ev("UPDATED", "Maintenance invoice", "co_5")}`), /archived: restore it/, "an archived invoice can't be edited")
-  await assert.rejects(sqlAs("EMP", `insert into ops.maintenance_invoice_items (id, invoice_id, line_no, item_id, item_name, price) values ('co_5_li2', 'co_5', 1, 'itm_3', 'Brake pads', 10); update ops.maintenance_invoices set base_amount = 1010 where id = 'co_5'; ${ev("UPDATED", "Maintenance invoice", "co_5", { reason: "Add" })}`), /archived/, "…nor its items")
-  await assert.rejects(sqlAs("EMP", `update ops.maintenance_invoices set status = 'ACTIVE' where id = 'co_5'; ${ev("RESTORED", "Maintenance invoice", "co_5")}`), /reason .* RESTORED event/, "restoring needs a reason")
-  await sqlAs("EMP", `update ops.maintenance_invoices set status = 'ACTIVE' where id = 'co_5'; ${ev("RESTORED", "Maintenance invoice", "co_5", { reason: "Not a duplicate" })}`)
-  assert.equal((await one(`select status from ops.maintenance_invoices where id = 'co_5'`)).status, "ACTIVE", "restored")
-  // EMP 1 archives and restores too (edit); neither EMP 1 nor the Employee deletes permanently; the Owner does.
-  await sqlAs("EMP1", `update ops.maintenance_invoices set status = 'ARCHIVED' where id = 'co_6'; ${ev("ARCHIVED", "Maintenance invoice", "co_6", { reason: "Wrong vehicle" })}`)
-  await sqlAs("EMP1", `update ops.maintenance_invoices set status = 'ACTIVE' where id = 'co_6'; ${ev("RESTORED", "Maintenance invoice", "co_6", { reason: "Right vehicle after all" })}`)
+  /* ================================================================ T-7 no archive; deletion is the Owner's and Dev's */
+  assert.equal(await count(`select count(*) from information_schema.columns where table_schema = 'ops' and table_name = 'maintenance_invoices' and column_name in ('status', 'archived_at', 'archive_reason')`), 0, "a bill has no archive status")
   for (const k of ["EMP", "EMP1"] as const) {
-    assert.deepEqual(await sqlAs(k, `delete from ops.maintenance_invoices where id = 'co_6' returning id`), [], `${k}: no permanent deletion`)
+    assert.deepEqual(await sqlAs(k, `delete from ops.maintenance_invoices where id = 'co_6' returning id`), [], `${k}: deletes no bill`)
     await assert.rejects(sqlAs(k, ev("DELETED", "Maintenance invoice", "co_6", { reason: "Try" })), /row-level security|row level security/, `${k}: not even its DELETED event`)
   }
-  await sqlAs("OWNER", `delete from ops.maintenance_invoices where id = 'co_6'; ${ev("DELETED", "Maintenance invoice", "co_6", { reason: "Entered by mistake" })}`)
-  assert.equal(await count(`select count(*) from ops.maintenance_invoices where id = 'co_6'`), 0, "the Owner deletes permanently")
-  await assert.rejects(sqlAs("EMP", `insert into ops.maintenance_invoices (id, invoice_no, date, vehicle_id, office, supplier_id, supplier_name, service_km, tax_type, tax_rate, base_amount, status)
-    values ('arch_new', 'A1', '${T}', 'veh_3', true, 'sup_2', 'Vel Diesel Services', 1, 'IGST', 0, 1, 'ARCHIVED'); ${ev("CREATED", "Maintenance invoice", "arch_new")}`), /created active/, "an invoice starts active")
+  for (const k of ["TATA", "ADBLUE"] as const) assert.deepEqual(await sqlAs(k, `delete from ops.maintenance_invoices where id = 'co_6' returning id`), [], `${k}: deletes no bill`)
+  await assert.rejects(sqlAs("OWNER", `delete from ops.maintenance_invoices where id = 'co_6'; ${ev("DELETED", "Maintenance invoice", "co_6")}`), /reason \(at least 3 characters\) is required on its DELETED event/, "a deletion needs a reason")
+  await sqlAs("OWNER", `delete from ops.maintenance_invoices where id = 'co_6'; ${ev("DELETED", "Maintenance invoice", "co_6", { reason: "Entered by mistake", before: { id: "co_6", items: [{ id: "co_6_li" }] } })}`)
+  assert.equal(await count(`select count(*) from ops.maintenance_invoices where id = 'co_6'`) + await count(`select count(*) from ops.maintenance_invoice_items where invoice_id = 'co_6'`), 0, "the Owner deletes a bill: it and its items are gone")
+  assert.deepEqual(await one(`select e.actor_role::text r, e.reason, e.before -> 'items' -> 0 ->> 'id' item, e.actor_user_id = '${P.OWNER}' who, e.at is not null at from audit.events e where e.record_id = 'co_6' and e.action = 'DELETED'`),
+    { r: "OWNER", reason: "Entered by mistake", item: "co_6_li", who: true, at: true }, "…its DELETED event keeps who, when, why and the bill")
 
   /* ================================================================ T-8 attachments */
   const att = (id: string, inv: string, o: { ext?: string; mime?: string; size?: number; path?: string } = {}) => {
@@ -436,15 +430,7 @@ async function main() {
     [{ attachment_id: "a_p0", reason: "Upload not completed within 24 hours", requested_by: null }, { attachment_id: "a_p1", reason: "Upload not completed within 24 hours", requested_by: null }], "expired uploads queued")
   assert.equal(await count(`select count(*) from audit.events where module = 'Maintenance' and actor_kind = 'SYSTEM' and record_id in ('a_p0', 'a_p1')`), 2, "…each with a SYSTEM event")
   await sqlAs("EMP", att("a_11", "mnt_1"))
-  // Archive never queues or touches a file.
-  const queued0 = await count(`select count(*) from ops.maintenance_storage_purges`)
-  await sqlAs("EMP", `update ops.maintenance_invoices set status = 'ARCHIVED' where id = 'mnt_1'; ${ev("ARCHIVED", "Maintenance invoice", "mnt_1", { reason: "Check later" })}`)
-  assert.equal(await count(`select count(*) from ops.maintenance_storage_purges`), queued0, "archiving queues no file")
-  assert.equal(await count(`select count(*) from storage.objects where name = 'invoices/mnt_1/a_1.jpg'`), 1, "…and the file stays")
-  await assert.rejects(sqlAs("OWNER", `delete from ops.maintenance_attachments where id = 'a_1'; ${ev("DELETED", "Maintenance attachment", "a_1", { reason: "Wrong bill" })}`), /archived: restore it/, "no attachment removed from an archived invoice")
-  await assert.rejects(sqlAs("EMP", att("a_12", "mnt_1")), /active maintenance invoice/, "…nor added")
-  await sqlAs("EMP", `update ops.maintenance_invoices set status = 'ACTIVE' where id = 'mnt_1'; ${ev("RESTORED", "Maintenance invoice", "mnt_1", { reason: "Checked" })}`)
-  assert.equal(await count(`select count(*) from ops.maintenance_attachments where invoice_id = 'mnt_1' and status = 'STORED'`), 1, "restore brings the invoice back with its attachment")
+  await assert.rejects(sqlAs("EMP", att("a_x", "no_such_invoice")), /saved maintenance invoice|foreign key/, "an attachment belongs to a saved bill")
   // Removing one attachment: Owner / Dev only, with a reason; it queues the file.
   assert.deepEqual(await sqlAs("EMP", `delete from ops.maintenance_attachments where id = 'a_1' returning id`), [], "Employee: no attachment removal")
   await assert.rejects(sqlAs("EMP1", `${ev("DELETED", "Maintenance attachment", "a_1", { reason: "Wrong bill" })}`), /row-level security|row level security/, "EMP 1: not even a DELETED event")
@@ -521,8 +507,6 @@ async function main() {
     await sqlAs("EMP", upload("co_5", "a_r1"))
     await sqlAs("EMP", confirm("a_r1"))
     await sqlAs("EMP", att("a_r2", "co_5", { ext: "pdf" }))
-    // An ARCHIVED invoice with items and attachments must not stop a reset (review, 3 Dec 2026).
-    await sqlAs("DEV", `update ops.maintenance_invoices set status = 'ARCHIVED' where id = 'co_5'; ${ev("ARCHIVED", "Maintenance invoice", "co_5", { reason: "Before the reset" })}`)
     // 02 backup: the attachment rows, and the bill files in its Storage list (the files themselves are downloaded apart).
     const backup = ((await db.exec(read(SCRIPTS, "02-backup-business-data.sql"))).at(-1)!.rows[0] as { backup: { row_counts: Record<string, number>; storage: { contents_included: boolean; objects: { bucket: string; path: string }[] } } }).backup
     assert.equal(backup.row_counts["ops.maintenance_attachments"], await count(`select count(*) from ops.maintenance_attachments`), "02 backs up the attachment rows")
@@ -541,7 +525,7 @@ async function main() {
     for (const t of ["maintenance_masters", "maintenance_invoices", "maintenance_invoice_items", "maintenance_attachments"]) assert.equal(await count(`select count(*) from ops.${t}`), 0, `05: ops.${t} cleared`)
     assert.equal(await count(`select count(*) from ops.maintenance_storage_purges`), queueBefore + 2, "05: the two live files queued, the queue kept")
     assert.equal(await count(`select count(*) from storage.objects where name = 'invoices/co_5/a_r1.jpg'`), 1, "05: Storage untouched (the app's cleanup removes the file)")
-    assert.deepEqual(stops(await runScript(RO, "36-maintenance-post-apply.sql")).filter((s) => !s.startsWith("16") && !s.startsWith("3 ")), [], "36 still OK after a reset (row 3 sees this test's simulated release rows)")
+    assert.deepEqual(stops(await runScript(RO, "36-maintenance-post-apply.sql")), [], "36 still OK after a reset (the permission rows kept)")
   }
   await db.close()
   {
@@ -573,7 +557,7 @@ async function main() {
     assert.deepEqual(stops((await cdb.exec(read(RO, "36-maintenance-post-apply.sql"))).at(-1)!.rows as Check[]), [], "re-applied after the rollback: 36 OK")
     await cdb.close()
   }
-  console.log("maintenance db: migrations (prerequisites, idempotence, module_resource kept), roles, invoices / items, tax = calculateTax, company from assignments, month locks, archive / restore, attachments and Storage rules, file-cleanup queue, audit and reasons, duplicate lookup, reset and rollback: all checks passed")
+  console.log("maintenance db: migrations (prerequisites, idempotence, module_resource kept), roles, invoices / items, tax = calculateTax, company from assignments, month locks, deletion (no archive), attachments and Storage rules, file-cleanup queue, audit and reasons, duplicate lookup, reset and rollback: all checks passed")
 }
 
 main().catch((e) => {

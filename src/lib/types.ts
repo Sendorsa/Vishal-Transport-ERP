@@ -214,6 +214,70 @@ export interface Driver extends BaseEntity {
   status: EntityStatus
 }
 
+/* ------------------------------------------------- Vehicle Service → Maintenance (owner, 2 Dec 2026; released 4 Dec 2026) */
+
+/** The two Maintenance lists: suppliers / workshops and maintenance items. */
+export type MaintenanceMasterKind = "SUPPLIER" | "ITEM"
+
+/** A Maintenance list entry (ops.maintenance_masters). Never deleted — renamed, archived and restored. */
+export interface MaintenanceMaster extends BaseEntity {
+  kind: MaintenanceMasterKind
+  name: string
+  status: "ACTIVE" | "ARCHIVED"
+}
+
+export type MaintenanceTaxType = "CGST_SGST" | "IGST"
+
+/** One item line of a maintenance bill (ops.maintenance_invoice_items): a list item, its name when chosen, its price. */
+export interface MaintenanceLine {
+  id: string
+  itemId: string
+  /** The item's name when it was chosen — kept when the list entry is renamed or archived. */
+  itemName: string
+  price: number
+}
+
+/**
+ * A bill file's record (ops.maintenance_attachments; the file is object `storagePath` in the private bucket
+ * maintenance-bills). PENDING: recorded, the upload under way (its uploader only, 24 h); STORED: the file is in Storage
+ * (checked by the database). Expired uploads are never loaded.
+ */
+export interface MaintenanceAttachment {
+  id: string
+  fileName: string
+  mimeType: "image/jpeg" | "image/png" | "application/pdf"
+  sizeBytes: number
+  /** `invoices/{invoice id}/{attachment id}.{jpg|png|pdf}` — built from ids, never from the file name. */
+  storagePath: string
+  status: "PENDING" | "STORED"
+  createdAt: string
+}
+
+/**
+ * A maintenance bill (ops.maintenance_invoices): one workshop invoice for one vehicle, with its item lines, one tax type
+ * and rate, one Service KM reading. Bills are never archived (owner, 4 Dec 2026): created, viewed, edited, and deleted
+ * permanently by the Owner / Dev (with a reason; its items and files go with it). Totals are calculated, never stored
+ * (domain/maintenance.ts; the database generates the same).
+ */
+export interface MaintenanceInvoice extends BaseEntity {
+  invoiceNo: string
+  date: string
+  vehicleId: string
+  /** The vehicle's customer on `date`; null exactly when `office`. */
+  customerId: string | null
+  /** "Office / No Customer": only for a vehicle with no customer on `date`, and only when chosen explicitly. */
+  office: boolean
+  supplierId: string
+  /** The supplier's name when it was chosen — kept when the list entry is renamed or archived. */
+  supplierName: string
+  serviceKm: number
+  taxType: MaintenanceTaxType
+  taxRate: number
+  items: MaintenanceLine[]
+  remarks: string
+  attachments: MaintenanceAttachment[]
+}
+
 /* ----------------------------------------------------------------------------- Expense (Phase 1, browser only) */
 
 /** Expense → Road Tax, Insurance, Fitness, Fines, Broker Charges (owner, 25 Nov 2026). */
@@ -995,6 +1059,8 @@ export interface CollectionMap {
   tyre_masters: TyreMaster
   tyre_invoices: TyreInvoice
   tyre_payments: TyrePayment
+  maintenance_masters: MaintenanceMaster
+  maintenance_invoices: MaintenanceInvoice
   expenses: Expense
   brokers: Broker
   expense_month_locks: ExpenseMonthLock

@@ -41,7 +41,8 @@ const UNRELEASED_PAGES: [string, (role: Role) => boolean][] = [
   ["/fines", (r) => expenseSectionAllowed(r, "FINE")],
   ["/broker-charges", (r) => expenseSectionAllowed(r, "BROKER")],
   ["/expenses", (r) => can(r, "expenses")],
-  // Vehicle Service → Maintenance (owner, 3 Dec 2026): Dev only while unreleased — every page under /maintenance.
+  // Vehicle Service → Maintenance (owner, 4 Dec 2026): Dev, the Owner, the Employee and EMP 1 — every page under
+  // /maintenance; never the AdBlue profiles (they are also held to AdBlue and Diesel above).
   ["/maintenance", (r) => can(r, "maintenance")],
   // Operations → Customers (owner, 1 Dec 2026): Dev, the Owner and EMP 1 — never the Employee (permissions.ts customersPageAllowed).
   ["/customers", customersPageAllowed],

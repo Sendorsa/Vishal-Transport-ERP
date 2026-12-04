@@ -12,8 +12,9 @@ import { SearchBar } from "@/components/shared/filter-bar"
 import { StatusBadge } from "@/components/shared/status-badge"
 import { masterKey } from "@/domain/tyre"
 import type { MaintenanceMaster, MaintenanceMasterKind } from "@/domain/maintenance"
+import { useArchiveMaintenanceMaster, useSaveMaintenanceMaster } from "@/lib/api/hooks"
 import { useCan } from "@/lib/app-state"
-import { useMaintenanceActions, useMaintenanceData } from "./maintenance-data"
+import { useMaintenanceData } from "./maintenance-data"
 
 const LABEL: Record<MaintenanceMasterKind, { one: string; many: string }> = {
   SUPPLIER: { one: "Supplier / workshop", many: "Suppliers / Workshops" },
@@ -23,11 +24,13 @@ const LABEL: Record<MaintenanceMasterKind, { one: string; many: string }> = {
 /**
  * Maintenance → Lists (the Tyre Lists dialog's pattern): Suppliers / Workshops and Maintenance Items — add, search,
  * rename, archive / restore, show archived. Names are unique (spaces and capitals ignored). A rename or archive never
- * changes an invoice: each invoice keeps the name it was saved with. GUI prototype: the in-memory demo store.
+ * changes a bill: each bill keeps the name it was saved with. Add: `create`; rename, archive, restore: `edit` (Dev, Owner,
+ * Employee, EMP 1). Entries are never deleted (bills point at them).
  */
 export function MaintenanceListsDialog({ onClose }: { onClose: () => void }) {
   const d = useMaintenanceData()
-  const act = useMaintenanceActions()
+  const save = useSaveMaintenanceMaster()
+  const archive = useArchiveMaintenanceMaster()
   const can = useCan()
   const mayAdd = can("maintenance", "create")
   const mayEdit = can("maintenance", "edit") // rename, archive, restore
@@ -44,14 +47,13 @@ export function MaintenanceListsDialog({ onClose }: { onClose: () => void }) {
   const archivedCount = d.masters.filter((m) => m.kind === kind && m.status === "ARCHIVED").length
   const duplicate = adding.trim() ? d.masters.find((m) => m.kind === kind && masterKey(m.name) === masterKey(adding)) : undefined
   const renameDuplicate = renaming && renaming.name.trim() ? d.masters.find((m) => m.id !== renaming.m.id && m.kind === kind && masterKey(m.name) === masterKey(renaming.name)) : undefined
-  const run = (fn: () => void, ok: string) => {
+  const run = async (fn: () => Promise<unknown>, ok: string) => {
     try {
-      fn()
+      await fn()
       toast.success(ok)
       return true
-    } catch (e) {
-      toast.error(e instanceof Error ? e.message : String(e))
-      return false
+    } catch {
+      return false // the hook shows the error
     }
   }
 
@@ -87,7 +89,7 @@ export function MaintenanceListsDialog({ onClose }: { onClose: () => void }) {
           onSubmit={(e) => {
             e.preventDefault()
             if (!adding.trim() || duplicate) return
-            if (run(() => act.createMaster(kind, adding), `${label.one} added`)) setAdding("")
+            void run(() => save.mutateAsync({ kind, name: adding }), `${label.one} added`).then((ok) => ok && setAdding(""))
           }}
         >
           <Input value={adding} onChange={(e) => setAdding(e.target.value)} placeholder={`New ${label.one.toLowerCase()}…`} aria-label={`New ${label.one.toLowerCase()}`} />
@@ -119,7 +121,7 @@ export function MaintenanceListsDialog({ onClose }: { onClose: () => void }) {
                     onSubmit={(e) => {
                       e.preventDefault()
                       if (!renaming.name.trim() || renameDuplicate) return
-                      if (run(() => act.renameMaster(m.id, renaming.name), "Renamed — existing invoices keep their name")) setRenaming(null)
+                      void run(() => save.mutateAsync({ id: m.id, kind, name: renaming.name, version: m.updatedAt }), "Renamed — existing bills keep their name").then((ok) => ok && setRenaming(null))
                     }}
                   >
                     <Input autoFocus value={renaming.name} onChange={(e) => setRenaming({ m, name: e.target.value })} className="h-8 min-w-40 flex-1" aria-label="New name" />
@@ -146,7 +148,7 @@ export function MaintenanceListsDialog({ onClose }: { onClose: () => void }) {
                       size="icon-sm"
                       aria-label={m.status === "ARCHIVED" ? `Restore ${m.name}` : `Archive ${m.name}`}
                       title={m.status === "ARCHIVED" ? "Restore" : "Archive — not offered for new invoices; existing invoices keep it"}
-                      onClick={() => run(() => act.setMasterStatus(m.id, m.status === "ARCHIVED" ? "ACTIVE" : "ARCHIVED"), `${m.name} ${m.status === "ARCHIVED" ? "restored" : "archived"}`)}
+                      onClick={() => void run(() => archive.mutateAsync({ id: m.id, restore: m.status === "ARCHIVED", version: m.updatedAt }), `${m.name} ${m.status === "ARCHIVED" ? "restored" : "archived"}`)}
                     >
                       {m.status === "ARCHIVED" ? <RotateCcw /> : <Archive />}
                     </Button>

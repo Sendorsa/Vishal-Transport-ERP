@@ -17,12 +17,15 @@ import { pickSheetMonth, sheetMonths, sheetYears, type SheetBasis } from "@/doma
 import { useCan, useCurrentMonth } from "@/lib/app-state"
 import { formatDate, formatINR, formatNumber } from "@/lib/format"
 import { maintenanceFilterOptions, useMaintenanceData } from "./maintenance-data"
-import { OfficeBadge, PrototypeBadge } from "./maintenance-register"
+import { OfficeBadge } from "./maintenance-register"
 
 const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
 const inr = (n: number) => <span className="num">{formatINR(n)}</span>
 
-/** Maintenance → Monthly Sheet (Tyre's Monthly Sheet design): any month of a calendar / financial year, one row per invoice. */
+/**
+ * Maintenance → Monthly Sheet (Tyre's Monthly Sheet design): any month of a calendar / financial year, one row per bill,
+ * with company- and supplier-wise totals — calculated from the saved bills (a deleted bill is in none of them).
+ */
 export function MaintenanceMonthlySheet() {
   const can = useCan()
   const d = useMaintenanceData()
@@ -55,7 +58,6 @@ export function MaintenanceMonthlySheet() {
         title="Maintenance Monthly Sheet"
         backHref="/maintenance"
         backLabel="Maintenance"
-        meta={<PrototypeBadge />}
         description="Historical monthly records — one row per maintenance invoice of the chosen month, with its totals. Calculated from the invoices, nothing stored."
         actions={
           <div className="flex flex-wrap items-center gap-2 max-sm:w-full">

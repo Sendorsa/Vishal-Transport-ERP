@@ -13,7 +13,7 @@ export const RESOURCES = [
   "diesel",
   "adblue", // AdBlue inventory and vehicle AdBlue entries (owner, 11 Nov 2026: its own resource, out of "diesel")
   "tyres", // Tyre Data → Tyre: tyre / repair invoices and their masters (owner, 17 Nov 2026)
-  "maintenance", // Vehicle Service → Maintenance: maintenance invoices, their lists and bill attachments (owner, 2 Dec 2026) — Dev only for now (UNRELEASED, owner 3 Dec 2026)
+  "maintenance", // Vehicle Service → Maintenance: maintenance bills, their lists and bill attachments (owner, 2 Dec 2026) — Dev, Owner, Employee, EMP 1; delete Owner / Dev (owner, 4 Dec 2026)
   "expenses", // Expense: Road Tax, Insurance, Fitness, Fines, Broker Charges (owner, 25 Nov 2026) — Dev, the Owner and EMP 1 only (UNRELEASED_ROLES)
   "invoices",
   "payments",
@@ -35,10 +35,11 @@ export const DEV_ONLY: readonly Resource[] = ["accounts", "system"]
  * Business modules still in development, Dev only until the owner releases them (temporary — not administration, so
  * not DEV_ONLY). `can()` refuses them to every role not in UNRELEASED_ROLES; the Owner's map already lists them
  * (BUSINESS_ACCESS), so releasing one = removing it here (and, on the shared database, its role_permissions rows).
- * Expense: owner, 25 Nov 2026. Maintenance: owner, 3 Dec 2026 — Dev only for now (no UNRELEASED_ROLES entry = Dev); to
- * release it to the Owner, Employee and EMP 1, remove it here and add their `maintenance:*` rows in a migration.
+ * Expense: owner, 25 Nov 2026. Maintenance was released on 4 Dec 2026 (owner): Dev, the Owner, the Employee and EMP 1
+ * view / add / edit through BUSINESS_ACCESS / EMPLOYEE_ACCESS, delete stays Owner / Dev (canDelete), the AdBlue
+ * profiles have none — migration 20261202000100 adds the matching `maintenance:*` rows.
  */
-export const UNRELEASED: readonly Resource[] = ["expenses", "maintenance"]
+export const UNRELEASED: readonly Resource[] = ["expenses"]
 /**
  * The roles an unreleased module is released to (then within their map). Expense: Dev; the Owner — every section, view /
  * add / edit / delete (owner, 28 Nov 2026; BUSINESS_ACCESS already lists expenses:*); EMP 1 — view and edit of Road Tax,

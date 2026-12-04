@@ -6,22 +6,23 @@
 --
 -- Bucket `maintenance-bills`: private (no public URL), 10 MB per file, JPG / PNG / PDF only — Storage itself refuses
 -- anything else. Object names are `invoices/{invoice_id}/{attachment_id}.{ext}`, built from ids (never the original file
--- name), and every object must belong to an attachment row (ops.maintenance_attachments):
--- Maintenance is Dev only for now (owner, 3 Dec 2026: no `maintenance` permission row), so today only Dev passes these:
+-- name), and every object must belong to an attachment row (ops.maintenance_attachments). Who passes (owner, 4 Dec
+-- 2026): Dev, the Owner, the Employee and EMP 1 read and upload; only the Owner and Dev delete; the AdBlue profiles nothing.
 --   read     — Maintenance `view`, and the attachment is STORED (or your own upload still PENDING); a role with
 --              Maintenance `delete` also sees a file queued for removal (the Storage API reads before it deletes).
 --              Signed links need this.
---   upload   — Maintenance `create` or `edit`: only your own PENDING attachment's path, within 24 h, on an active
---              invoice in an open month. Never overwritten (no UPDATE rule; uploads use upsert: false).
---   delete   — Maintenance `delete` only (private.can(…, 'delete'): Dev today; never the Employee or EMP 1), and only a file that is queued for removal
---              (ops.maintenance_storage_purges) and that no live attachment uses. So no one removes a live file, and
---              no role without `delete` removes any — not through the app, the Storage API or SQL.
+--   upload   — Maintenance `create` or `edit`: only your own PENDING attachment's path, within 24 h, on an invoice in an
+--              open month. Never overwritten (no UPDATE rule; uploads use upsert: false).
+--   delete   — Maintenance `delete` only (private.can(…, 'delete'): the Owner and Dev; never the Employee or EMP 1), and
+--              only a file that is queued for removal (ops.maintenance_storage_purges) and that no live attachment uses.
+--              So no one removes a live file, and no role without `delete` removes any — not through the app, the
+--              Storage API or SQL.
 -- Files are removed ONLY through the Storage API (Supabase blocks SQL deletes from storage tables): the app claims due
 -- queue rows (maintenance_purge_claim), calls Storage remove(), then reports each (maintenance_purge_finish) — a row is
 -- completed only once the object is confirmed gone — and only when the database can really see storage.objects
 -- (private.maintenance_storage_readable; this migration refuses to run otherwise); failures are retried with backoff
 -- (2^attempts minutes, ≤ 24 h).
--- Archive and restore never touch a file: only permanent deletion or an expired upload queues one.
+-- Only a deletion (of a bill or of one attachment) or an expired upload queues a file.
 --
 -- Additive: one bucket row, three policies on storage.objects, six functions. Rollback:
 -- supabase/scripts/14-rollback-maintenance.sql (the empty bucket is then deleted in the Dashboard / Storage API).
@@ -70,7 +71,7 @@ language sql stable security definer set search_path = '' as $$
       ((select private.can('maintenance', 'create')) or (select private.can('maintenance', 'edit'))) and exists (
         select 1 from ops.maintenance_attachments a join ops.maintenance_invoices i on i.id = a.invoice_id
         where a.storage_path = p_name and a.status = 'PENDING' and a.uploaded_by = private.current_profile_id()
-          and a.created_at > now() - interval '24 hours' and i.status = 'ACTIVE' and private.month_open(i.date))
+          and a.created_at > now() - interval '24 hours' and private.month_open(i.date))
     when 'delete' then
       (select private.can('maintenance', 'delete'))
       and exists (select 1 from ops.maintenance_storage_purges q where q.storage_path = p_name and q.completed_at is null)

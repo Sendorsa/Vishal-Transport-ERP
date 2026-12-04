@@ -27,13 +27,14 @@ import {
   sameInvoice,
   serviceKmProblem,
   taxRateProblem,
-  type MaintenanceAttachment,
   type MaintenanceTaxType,
   type MaintenanceView,
 } from "@/domain/maintenance"
+import { isSharedBackend } from "@/lib/api/client"
+import { useAddMaintenanceFiles, useSaveMaintenanceInvoice, useSaveMaintenanceMaster } from "@/lib/api/hooks"
 import { formatDate, formatINR, formatNumber, todayISO } from "@/lib/format"
 import { cn } from "@/lib/utils"
-import { useMaintenanceActions, useMaintenanceData } from "./maintenance-data"
+import { useMaintenanceData } from "./maintenance-data"
 
 interface LineDraft {
   key: string
@@ -53,9 +54,10 @@ const blankLine = (): LineDraft => ({ key: `l${++seq}`, itemId: "", price: "" })
 const ACCEPT = ".jpg,.jpeg,.png,.pdf,image/jpeg,image/png,application/pdf"
 
 /**
- * Add / Edit Maintenance Invoice — the Tyre invoice modal's shell and behaviour (owner, 2 Dec 2026): large on desktop,
- * full screen on phones, sticky header (who / what) and footer (total, Save), the body scrolls; closing with unsaved
- * input asks first. GUI PROTOTYPE: saving writes to the in-memory demo store only (maintenance-data.ts).
+ * Add / Edit Maintenance bill — the Tyre invoice modal's shell and behaviour (owner, 2 Dec 2026): large on desktop, full
+ * screen on phones, sticky header (who / what) and footer (total, Save), the body scrolls; closing with unsaved input
+ * asks first. Saves through the API (create: `create`; edit: `edit` — Dev, Owner, Employee, EMP 1); the files picked
+ * are uploaded once the bill is saved (shared database only).
  */
 export function MaintenanceInvoiceDialog({ invoice, onClose }: { invoice?: MaintenanceView; onClose: () => void }) {
   const d = useMaintenanceData()
@@ -66,7 +68,9 @@ export function MaintenanceInvoiceDialog({ invoice, onClose }: { invoice?: Maint
 function Form({ invoice, onClose }: { invoice?: MaintenanceView; onClose: () => void }) {
   const router = useRouter()
   const d = useMaintenanceData()
-  const act = useMaintenanceActions()
+  const saveInvoice = useSaveMaintenanceInvoice()
+  const saveMaster = useSaveMaintenanceMaster()
+  const addFiles = useAddMaintenanceFiles()
   const today = todayISO()
 
   const [f, setF] = useState(() => ({
@@ -104,7 +108,7 @@ function Form({ invoice, onClose }: { invoice?: MaintenanceView; onClose: () => 
   const vehicleOptions = d.vehicles
     .filter((v) => v.status !== "ARCHIVED" || v.id === invoice?.vehicleId)
     .sort((a, b) => a.regNo.localeCompare(b.regNo))
-    .map((v) => ({ value: v.id, label: `${v.regNo} · ${v.type}` }))
+    .map((v) => ({ value: v.id, label: [v.regNo, d.typeOf(v.id)].filter(Boolean).join(" · ") }))
 
   const vehicle = d.vehicle.get(f.vehicleId)
   const customerId = d.customerOn(f.vehicleId, f.date)
@@ -149,7 +153,7 @@ function Form({ invoice, onClose }: { invoice?: MaintenanceView; onClose: () => 
   const invalid = Object.values(errors).some(Boolean) || lines.some((l) => lineError(l)) || !!reasonError
   const show = (e: string | null | undefined) => (submitted ? (e ?? undefined) : undefined)
 
-  const addFiles = (list: FileList | null) => {
+  const pickFiles = (list: FileList | null) => {
     if (!list?.length) return
     const existing = invoice?.attachments.length ?? 0
     const ok: PendingFile[] = []
@@ -170,69 +174,60 @@ function Form({ invoice, onClose }: { invoice?: MaintenanceView; onClose: () => 
       return fs.filter((x) => x.key !== key)
     })
 
-  const addSupplier = async (name: string) => {
+  const addMaster = async (kind: "SUPPLIER" | "ITEM", name: string, fallback: string) => {
     try {
-      const m = act.createMaster("SUPPLIER", name)
-      toast.success(`Supplier "${m.name}" added to the list`)
+      const m = await saveMaster.mutateAsync({ kind, name })
+      toast.success(`${kind === "SUPPLIER" ? "Supplier" : "Item"} "${m.name}" added to the list`)
       return m.id
-    } catch (e) {
-      toast.error(e instanceof Error ? e.message : String(e))
-      return f.supplierId
+    } catch {
+      return fallback // the hook shows the error
     }
   }
-  const addItem = (key: string) => async (name: string) => {
-    try {
-      const m = act.createMaster("ITEM", name)
-      toast.success(`Item "${m.name}" added to the list`)
-      return m.id
-    } catch (e) {
-      toast.error(e instanceof Error ? e.message : String(e))
-      return lines.find((l) => l.key === key)?.itemId ?? ""
-    }
-  }
+  const addSupplier = (name: string) => addMaster("SUPPLIER", name, f.supplierId)
+  const addItem = (key: string) => (name: string) => addMaster("ITEM", name, lines.find((l) => l.key === key)?.itemId ?? "")
 
-  const submit = () => {
+  const submit = async () => {
     setSubmitted(true)
     if (invalid) {
       toast.error(reasonError && !Object.values(errors).some(Boolean) && !lines.some((l) => lineError(l)) ? "Enter the reason for the change" : "Check the highlighted fields")
       return
     }
     setSaving(true)
-    const nameOf = (id: string) => d.master.get(id)?.name ?? ""
-    const attachments: MaintenanceAttachment[] = [
-      ...(invoice?.attachments ?? []),
-      ...files.map((p) => ({ id: `mna_${p.key}_${Date.now()}`, fileName: p.file.name, mimeType: p.file.type as MaintenanceAttachment["mimeType"], sizeBytes: p.file.size, url: p.url, addedAt: new Date().toISOString() })),
-    ]
-    const savedInvoice = act.saveInvoice(
-      {
-        invoiceNo: f.invoiceNo.trim(),
-        date: f.date,
-        vehicleId: f.vehicleId,
-        customerId: office ? null : customerId,
-        office,
-        supplierId: f.supplierId,
-        // Historical names (owner, 2 Dec 2026): kept unless a different supplier / item is chosen — never refreshed by
-        // re-selecting the same entry after a rename.
-        supplierName: invoice && invoice.supplierId === f.supplierId ? invoice.supplierName : nameOf(f.supplierId),
-        serviceKm: Number(f.serviceKm),
-        taxType: f.taxType,
-        taxRate: rate,
-        items: lines.map((l, n) => {
-          const before = l.id ? invoice?.items.find((i) => i.id === l.id) : undefined
-          return { id: l.id ?? `mnl_${l.key}_${Date.now()}`, itemId: l.itemId, itemName: before && before.itemId === l.itemId ? before.itemName : nameOf(l.itemId), price: prices[n] }
-        }),
-        remarks: f.remarks.trim(),
-        attachments,
-      },
-      invoice?.id
-    )
-    saved.current = true
-    const elsewhere = savedInvoice.date.slice(0, 7) !== today.slice(0, 7) ? `Dated ${monthLabel(savedInvoice.date.slice(0, 7))} — it's in the Monthly Sheet.` : undefined
-    toast.success(invoice ? "Invoice updated (prototype — not saved to the database)" : "Invoice saved (prototype — not saved to the database)", {
-      description: elsewhere,
-      ...(invoice ? {} : { action: { label: "View", onClick: () => router.push(`/maintenance/${savedInvoice.id}`) } }),
-    })
-    onClose()
+    try {
+      // The API sets the company (the vehicle's customer on the date), the names (kept on an edit unless the supplier /
+      // item changes) and the line ids; a financial change carries the reason.
+      const savedInvoice = await saveInvoice.mutateAsync({
+        id: invoice?.id,
+        version: invoice?.updatedAt,
+        reason: changed.length ? reason.trim() : undefined,
+        data: {
+          invoiceNo: f.invoiceNo.trim(),
+          date: f.date,
+          vehicleId: f.vehicleId,
+          office,
+          supplierId: f.supplierId,
+          serviceKm: Number(f.serviceKm),
+          taxType: f.taxType,
+          taxRate: rate,
+          items: lines.map((l, n) => ({ id: l.id, itemId: l.itemId, price: prices[n] })),
+          remarks: f.remarks.trim(),
+        },
+      })
+      saved.current = true
+      const failed = files.length ? await addFiles.mutateAsync({ invoiceId: savedInvoice.id, files: files.map((p) => p.file) }) : []
+      files.forEach((p) => URL.revokeObjectURL(p.url))
+      const elsewhere = savedInvoice.date.slice(0, 7) !== today.slice(0, 7) ? `Dated ${monthLabel(savedInvoice.date.slice(0, 7))} — it's in the Monthly Sheet.` : undefined
+      toast.success(invoice ? "Bill updated" : "Bill saved", {
+        description: elsewhere,
+        ...(invoice ? {} : { action: { label: "View", onClick: () => router.push(`/maintenance/${savedInvoice.id}`) } }),
+      })
+      if (failed.length) toast.error(`${failed.length} file${failed.length === 1 ? "" : "s"} not attached — add ${failed.length === 1 ? "it" : "them"} again with Edit`, { description: failed.join("; "), duration: 15000 })
+      onClose()
+    } catch {
+      // the hook shows the error; the form keeps the input
+    } finally {
+      setSaving(false)
+    }
   }
 
   // Unsaved input: anything typed since the modal opened. Closing then asks first (X, Esc, backdrop, Cancel).
@@ -257,9 +252,6 @@ function Form({ invoice, onClose }: { invoice?: MaintenanceView; onClose: () => 
           </DialogHeader>
 
           <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 py-4 sm:px-6">
-            <p className="mb-4 rounded-md border border-dashed bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
-              GUI prototype — this invoice is kept in this browser tab only, as demonstration data. Nothing is saved to the database, and files are never uploaded.
-            </p>
             <div className="grid gap-4 xl:grid-cols-[minmax(0,1fr)_280px]">
               <div className="min-w-0 space-y-4">
                 <Card>
@@ -282,7 +274,7 @@ function Form({ invoice, onClose }: { invoice?: MaintenanceView; onClose: () => 
                       </div>
                     </Field>
                     <Field label="Vehicle Type" hint="From the vehicle record">
-                      <div className="flex min-h-9 items-center rounded-md border bg-muted/40 px-3 text-sm">{vehicle ? vehicle.type : <span className="text-muted-foreground">Choose a vehicle</span>}</div>
+                      <div className="flex min-h-9 items-center rounded-md border bg-muted/40 px-3 text-sm">{vehicle ? d.typeOf(vehicle.id) || "—" : <span className="text-muted-foreground">Choose a vehicle</span>}</div>
                     </Field>
                     <Field label="Service KM" required error={show(errors.serviceKm)} hint="One reading for the whole invoice · whole km">
                       <Input type="number" inputMode="numeric" min={0} step={1} value={f.serviceKm} onChange={(e) => set("serviceKm")(e.target.value)} className="num" aria-invalid={!!show(errors.serviceKm)} />
@@ -290,9 +282,9 @@ function Form({ invoice, onClose }: { invoice?: MaintenanceView; onClose: () => 
                     {vehicle && (
                       <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 rounded-md border bg-muted/40 px-3 py-1.5 text-xs sm:col-span-2 lg:col-span-3" role="note">
                         <Gauge className="size-3.5 shrink-0 text-muted-foreground" />
-                        <span className="text-muted-foreground">Current vehicle odometer</span>
+                        <span className="text-muted-foreground">Last known vehicle odometer</span>
                         <span className="num text-sm font-semibold">{formatNumber(vehicle.odometerKm)} km</span>
-                        <span className="text-muted-foreground">Last updated {formatDate(vehicle.odometerDate)} · a reference only — Service KM never updates the odometer</span>
+                        <span className="text-muted-foreground">A reference only — Service KM never updates the odometer</span>
                       </div>
                     )}
                     {noCustomer && (
@@ -472,16 +464,17 @@ function Form({ invoice, onClose }: { invoice?: MaintenanceView; onClose: () => 
                     <span className="text-xs text-muted-foreground">JPG, PNG or PDF · up to 10 MB each</span>
                   </CardHeader>
                   <CardContent className="space-y-3">
-                    <input ref={fileInput} type="file" multiple accept={ACCEPT} className="hidden" onChange={(e) => addFiles(e.target.files)} />
+                    {!isSharedBackend && <p className="rounded-md border border-dashed bg-muted/40 px-3 py-2 text-xs text-muted-foreground">Bill files are kept in the shared database&apos;s file storage — they can&apos;t be added in this browser-only workspace.</p>}
+                    <input ref={fileInput} type="file" multiple accept={ACCEPT} className="hidden" onChange={(e) => pickFiles(e.target.files)} />
                     <button
                       type="button"
                       onClick={() => fileInput.current?.click()}
                       onDragOver={(e) => e.preventDefault()}
                       onDrop={(e) => {
                         e.preventDefault()
-                        addFiles(e.dataTransfer.files)
+                        if (isSharedBackend) pickFiles(e.dataTransfer.files)
                       }}
-                      disabled={attachmentCount >= MAX_ATTACHMENTS}
+                      disabled={!isSharedBackend || attachmentCount >= MAX_ATTACHMENTS}
                       className="flex w-full flex-col items-center gap-1 rounded-lg border border-dashed px-4 py-5 text-sm text-muted-foreground hover:bg-muted/40 disabled:opacity-50"
                     >
                       <Upload className="size-5" />
@@ -500,13 +493,13 @@ function Form({ invoice, onClose }: { invoice?: MaintenanceView; onClose: () => 
                     )}
                     {(invoice?.attachments.length ?? 0) > 0 && (
                       <div className="space-y-1.5">
-                        <p className="text-xs text-muted-foreground">Already attached — removed on the invoice page (Owner / Dev, with a reason):</p>
-                        <AttachmentGrid items={invoice!.attachments.map((a) => ({ key: a.id, name: a.fileName, size: a.sizeBytes, image: a.mimeType !== "application/pdf", url: a.url }))} />
+                        <p className="text-xs text-muted-foreground">Already attached — opened and removed (Owner / Dev, with a reason) on the bill page:</p>
+                        <AttachmentGrid items={invoice!.attachments.map((a) => ({ key: a.id, name: a.fileName, size: a.sizeBytes, image: a.mimeType !== "application/pdf" }))} />
                       </div>
                     )}
                     {files.length > 0 && (
                       <div className="space-y-1.5">
-                        {invoice && <p className="text-xs text-muted-foreground">To be added when you save:</p>}
+                        <p className="text-xs text-muted-foreground">Uploaded when you save:</p>
                         <AttachmentGrid items={files.map((p) => ({ key: p.key, name: p.file.name, size: p.file.size, image: p.file.type !== "application/pdf", url: p.url }))} onRemove={removeFile} />
                       </div>
                     )}
@@ -573,7 +566,7 @@ function Form({ invoice, onClose }: { invoice?: MaintenanceView; onClose: () => 
             <Button variant="outline" onClick={requestClose}>
               Cancel
             </Button>
-            <Button onClick={submit} disabled={saving}>
+            <Button onClick={() => void submit()} disabled={saving}>
               {invoice ? "Save changes" : "Save Invoice"}
             </Button>
           </DialogFooter>
@@ -610,22 +603,22 @@ function SummaryRow({ label, value }: { label: string; value: number }) {
   )
 }
 
-/** Thumbnails (images) or a PDF tile, with name and size; ✕ only where removal is allowed here. */
-export function AttachmentGrid({ items, onRemove, onOpen }: { items: { key: string; name: string; size: number; image: boolean; url: string }[]; onRemove?: (key: string) => void; onOpen?: (key: string) => void }) {
+/** Thumbnails (a local preview of a picked image) or a file tile, with name and size; ✕ only for files not yet saved. */
+function AttachmentGrid({ items, onRemove }: { items: { key: string; name: string; size: number; image: boolean; url?: string }[]; onRemove?: (key: string) => void }) {
   return (
     <ul className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-4">
       {items.map((a) => (
         <li key={a.key} className="group relative overflow-hidden rounded-lg border bg-background">
-          <button type="button" className="block w-full text-left" onClick={() => onOpen?.(a.key)} disabled={!onOpen} title={onOpen ? `Open ${a.name}` : a.name}>
+          <div className="block w-full text-left" title={a.name}>
             <div className="flex aspect-[4/3] items-center justify-center bg-muted/40">
-              {/* eslint-disable-next-line @next/next/no-img-element -- local previews (object / data URLs), not optimisable */}
-              {a.image ? <img src={a.url} alt={a.name} className="size-full object-cover" /> : <FileText className="size-8 text-muted-foreground" />}
+              {/* eslint-disable-next-line @next/next/no-img-element -- a local preview (object URL) of a file not saved yet */}
+              {a.image && a.url ? <img src={a.url} alt={a.name} className="size-full object-cover" /> : <FileText className="size-8 text-muted-foreground" />}
             </div>
             <div className="px-2 py-1.5">
               <div className="truncate text-xs font-medium">{a.name}</div>
               <div className="text-[11px] text-muted-foreground">{formatBytes(a.size)}</div>
             </div>
-          </button>
+          </div>
           {onRemove && (
             <button
               type="button"
