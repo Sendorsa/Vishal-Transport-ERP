@@ -17,6 +17,7 @@ import { SimpleSelect } from "@/components/shared/simple-select"
 import { StatusBadge } from "@/components/shared/status-badge"
 import { ExpenseImportPanel } from "./expense-import"
 import { assembleSystemBackup, backupFileName } from "@/lib/backup/assemble-system-backup"
+import { assembleCsvExport, csvExportFileName } from "@/lib/backup/csv-export"
 import { fetchBackup, fetchLocalExpenseCounts, fetchRestorePlan, useAdminAction, useRestoreBackup, useSettings, useSetupTankerMasters, useUpdateSettings } from "@/lib/api/hooks"
 import { isSharedBackend } from "@/lib/api/client"
 import { can as roleCan, hasOwnerAuthority } from "@/lib/permissions"
@@ -432,11 +433,20 @@ async function downloadBackup(prefix = "vishal-erp-backup") {
  * GET /api/erp/backup — Dev only on the server — and downloaded only when every table's count, the manifest re-check and
  * the JSON check pass; otherwise it says why and saves nothing. Restore: scripts/restore-system-backup.ts (a local
  * database only). Not in it: Supabase Auth (tokens) and Storage file contents (listed only).
+ * Export Complete Database (CSV) (owner, 4 Dec 2026): the same verified rows as one CSV per table in a ZIP with a
+ * manifest (src/lib/backup/csv-export.ts) — for reading and analysis; restore uses the JSON.
  */
-function CompleteBackupButton() {
-  const [busy, setBusy] = useState<string | null>(null)
-  const run = async () => {
-    setBusy("Starting…")
+function CompleteBackupButtons() {
+  const [busy, setBusy] = useState<{ kind: "json" | "csv"; text: string } | null>(null)
+  const save = (blob: Blob, name: string) => {
+    const a = document.createElement("a")
+    a.href = URL.createObjectURL(blob)
+    a.download = name
+    a.click()
+    URL.revokeObjectURL(a.href)
+  }
+  const run = async (kind: "json" | "csv") => {
+    setBusy({ kind, text: "Starting…" })
     try {
       const fetchPart = async (params: Record<string, string>) => {
         const res = await fetch(`/api/erp/backup?${new URLSearchParams(params)}`, { cache: "no-store" })
@@ -444,12 +454,16 @@ function CompleteBackupButton() {
         if (!res.ok || !body) throw new Error(body?.error?.message ?? `The backup request failed (${res.status}).`)
         return body
       }
-      const backup = await assembleSystemBackup(fetchPart, (done, total, table) => setBusy(table ? `${done + 1} / ${total} · ${table}` : "Checking…"))
-      const a = document.createElement("a")
-      a.href = URL.createObjectURL(new Blob([backup.text], { type: "application/json" }))
-      a.download = backupFileName(backup.manifest.exported_at)
-      a.click()
-      toast.success(`Complete backup downloaded: ${backup.tables} tables, ${backup.rows.toLocaleString("en-IN")} rows.`)
+      const progress = (done: number, total: number, table: string) => setBusy({ kind, text: table ? `${done + 1} / ${total} · ${table}` : kind === "csv" ? "Packaging…" : "Checking…" })
+      if (kind === "json") {
+        const backup = await assembleSystemBackup(fetchPart, progress)
+        save(new Blob([backup.text], { type: "application/json" }), backupFileName(backup.manifest.exported_at))
+        toast.success(`Complete backup downloaded: ${backup.tables} tables, ${backup.rows.toLocaleString("en-IN")} rows.`)
+      } else {
+        const csv = await assembleCsvExport(fetchPart, progress)
+        save(new Blob(csv.zip, { type: "application/zip" }), csvExportFileName(csv.manifest.exported_at))
+        toast.success(`Complete CSV export downloaded: ${csv.tables} tables, ${csv.rows.toLocaleString("en-IN")} rows — one CSV per table and a manifest, in one ZIP.`)
+      }
     } catch (e) {
       toast.error(e instanceof Error ? e.message : String(e), { duration: 15000 })
     } finally {
@@ -457,11 +471,19 @@ function CompleteBackupButton() {
     }
   }
   return (
-    <div className="space-y-1">
-      <Button size="sm" onClick={run} disabled={busy !== null}>
-        <Database /> {busy ? `Exporting… ${busy}` : "Complete database backup (JSON)"}
-      </Button>
-      <p className="text-xs text-muted-foreground">Every table, every row (accounts, audit trail and settings included), checked complete before it downloads. Not included: sign-in tokens and Storage file contents.</p>
+    <div className="space-y-3">
+      <div className="space-y-1">
+        <Button size="sm" onClick={() => run("json")} disabled={busy !== null}>
+          <Database /> {busy?.kind === "json" ? `Exporting… ${busy.text}` : "Complete database backup (JSON)"}
+        </Button>
+        <p className="text-xs text-muted-foreground">Every table, every row (accounts, audit trail and settings included), checked complete before it downloads. Not included: sign-in tokens and Storage file contents.</p>
+      </div>
+      <div className="space-y-1">
+        <Button variant="outline" size="sm" onClick={() => run("csv")} disabled={busy !== null}>
+          <Download /> {busy?.kind === "csv" ? `Exporting… ${busy.text}` : "Export Complete Database (CSV)"}
+        </Button>
+        <p className="text-xs text-muted-foreground">The same complete, checked data as one CSV file per table in a ZIP, with a manifest — for Excel and analysis. Restore uses the JSON backup.</p>
+      </div>
     </div>
   )
 }
@@ -487,7 +509,7 @@ function SharedDataPanel() {
           <p className="text-xs text-muted-foreground">Reset, Clear all data and Restore from file aren&apos;t available on the shared database. Recovery uses the database&apos;s own backups.</p>
           {roleCan(role, "system") && (
             <div className="space-y-3">
-              <CompleteBackupButton />
+              <CompleteBackupButtons />
               <div className="space-y-1">
                 <Button variant="outline" size="sm" onClick={() => downloadBackup("vishal-erp-shared-export")}>
                   <Download /> Export (read-only copy)

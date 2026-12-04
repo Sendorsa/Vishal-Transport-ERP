@@ -30,12 +30,22 @@ const FORMAT_VERSION = 2 // = BACKUP_FORMAT_VERSION (server code isn't imported 
 /** The manifest's checksum of a table, from its rows' JSON text: md5(jsonb_agg(row order by key)::text). */
 export const tableChecksum = (rows: string[]) => md5Hex(`[${rows.join(", ")}]`)
 
-export async function assembleSystemBackup(fetchPart: FetchBackupPart, onProgress?: (done: number, total: number, table: string) => void): Promise<AssembledBackup> {
+/** A table's rows as the database's own JSON text, in backup order — count and checksum already checked against the manifest. */
+export interface VerifiedTable {
+  table: string
+  rows: string[]
+}
+
+/**
+ * The manifest, then every table page by page, each table checked against the manifest's count and checksum (see above).
+ * Shared by the JSON backup and the CSV export, so both hold exactly the same verified rows. Throws, naming the table,
+ * on any difference.
+ */
+export async function fetchVerifiedTables(fetchPart: FetchBackupPart, onProgress?: (done: number, total: number, table: string) => void): Promise<{ manifest: BackupManifest; tables: VerifiedTable[] }> {
   const manifest = ((await fetchPart({ part: "manifest" })) as { manifest: BackupManifest }).manifest
   if (manifest?.format !== FORMAT || manifest.format_version !== FORMAT_VERSION) throw new Error("The server's backup isn't the expected format. Nothing was saved.")
   const exported = manifest.coverage.filter((c) => c.status === "exported").map((c) => c.table)
-  const parts: string[] = []
-  let rows = 0
+  const tables: VerifiedTable[] = []
   for (const [i, table] of exported.entries()) {
     onProgress?.(i, exported.length, table)
     const mine: string[] = []
@@ -51,10 +61,17 @@ export async function assembleSystemBackup(fetchPart: FetchBackupPart, onProgres
     if (mine.length !== manifest.row_counts[table]) throw new Error(`${table}: received ${mine.length} of ${manifest.row_counts[table]} rows — the data changed during the export. Nothing was saved; export again.`)
     if (tableChecksum(mine) !== manifest.checksums[table])
       throw new Error(`${table}: the rows received don't match the manifest's checksum — the data changed during the export. Nothing was saved; export again.`)
-    rows += mine.length
-    parts.push(`${JSON.stringify(table)}:[${mine.join(",")}]`)
+    tables.push({ table, rows: mine })
   }
   onProgress?.(exported.length, exported.length, "")
+  return { manifest, tables }
+}
+
+export async function assembleSystemBackup(fetchPart: FetchBackupPart, onProgress?: (done: number, total: number, table: string) => void): Promise<AssembledBackup> {
+  const { manifest, tables } = await fetchVerifiedTables(fetchPart, onProgress)
+  const exported = tables.map((t) => t.table)
+  const parts = tables.map((t) => `${JSON.stringify(t.table)}:[${t.rows.join(",")}]`)
+  const rows = tables.reduce((n, t) => n + t.rows.length, 0)
   const header = JSON.stringify(manifest)
   const text = `${header.slice(0, -1)},"tables":{${parts.join(",")}}}`
   // The file must be valid JSON holding exactly the declared tables and rows.

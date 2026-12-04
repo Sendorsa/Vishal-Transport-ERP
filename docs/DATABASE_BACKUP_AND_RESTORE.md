@@ -58,6 +58,20 @@ snapshot. A write after its table was exported is simply not in the file; a writ
 fails that table's checksum and the export stops ("export again"). Otherwise it says why and saves **nothing**. Pages of
 ≤ 2,000 rows / ~1.5 MB (a table without a primary key pages by position).
 
+### Settings → Data → Export Complete Database (CSV)
+
+Dev only, next to the JSON button (4 Dec 2026). The **same data** as the JSON backup — the same `/api/erp/backup`
+endpoint, the same discovered tables, every table checked against the manifest's count and checksum — written as one
+ZIP (`vishal-erp-complete-csv-<time>.zip`): one `<schema>.<table>.csv` per table (every row, every column), plus
+`_README.txt`, `_manifest.csv` (every table: file, rows, columns, primary key, status), `_columns.csv` (every column and
+its type) and `_manifest.json` (the full manifest: checksums, skipped schemas, Storage list). It follows the app's CSV
+convention (`src/lib/csv.ts`): RFC 4180 quoting, plain values. Database specifics: headers are the column names; NULL
+is an empty unquoted field and empty text is `""`; numbers exactly as stored (never rounded); timestamps in UTC ISO 8601;
+booleans `true` / `false`; arrays and JSON as JSON text; bytea as `\x…` hex; UTF-8 with a byte-order mark (for Excel).
+**For reading and analysis — restore uses the JSON file.** Limits: stored (uncompressed) ZIP up to 4 GB / 65,535 files.
+Opening a CSV in Excel can display long numbers in scientific notation or drop leading zeros, and a text value starting
+with `=` is shown as a formula — the file itself holds the exact value; use Data → From Text/CSV to import as text.
+
 ### SQL alternative
 
 `supabase/scripts/02-backup-business-data.sql`, SQL Editor, default role (`postgres`): the same format, coverage and
