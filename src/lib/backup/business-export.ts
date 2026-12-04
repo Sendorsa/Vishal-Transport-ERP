@@ -66,41 +66,11 @@ export interface BusinessData {
   monthLocks: MonthLock[]
 }
 
-/** Reads every list through the ERP's API (the role's own permissions; a list it may not read stops the export). */
-export async function loadBusinessData(api: typeof Api): Promise<BusinessData> {
-  const [settings, customers, vehicles, drivers, assignments, trips, diesel, fuelStations, tankers, tankerLoads, tankerDispenses, tankerTransfers, tankerAdjustments, industrialSupplies, adblue, adbluePurchases, adblueVendors, adbluePayments, tyreMasters, tyreInvoices, tyrePayments, expenses, brokers, brokerAllocations, expenseMonthLocks, invoices, payments, monthLocks] =
-    await Promise.all([
-      api.settings.get(),
-      api.customers.list(),
-      api.vehicles.list(),
-      api.drivers.list(),
-      api.assignments.list(),
-      api.trips.list(),
-      api.diesel.list(),
-      api.fuelStations.list(),
-      api.tankers.list(),
-      api.tankerLoads.list(),
-      api.tankerDispenses.list(),
-      api.tankerTransfers.list(),
-      api.tankerAdjustments.list(),
-      api.industrialSupplies.list(),
-      api.adblue.list(),
-      api.adbluePurchases.list(),
-      api.adblueVendors.list(),
-      api.adbluePayments.list(),
-      api.tyreMasters.list(),
-      api.tyreInvoices.list(),
-      api.tyrePayments.list(),
-      api.expenses.list(),
-      api.brokers.list(),
-      api.brokerAllocations.list(),
-      api.expenseMonths.list(),
-      api.invoices.list(),
-      api.payments.list(),
-      api.monthLocks.list(),
-    ])
-  return { settings, customers, vehicles, drivers, assignments, trips, diesel, fuelStations, tankers, tankerLoads, tankerDispenses, tankerTransfers, tankerAdjustments, industrialSupplies, adblue, adbluePurchases, adblueVendors, adbluePayments, tyreMasters, tyreInvoices, tyrePayments, expenses, brokers, brokerAllocations, expenseMonthLocks, invoices, payments, monthLocks }
-}
+/**
+ * Every list, through the ERP's API: one gated read (api.admin.businessData — Dev and the Owner only, refused on the
+ * server for every other role), which reads each module's list as its screen does, with the role's permissions.
+ */
+export const loadBusinessData = (api: typeof Api): Promise<BusinessData> => api.admin.businessData()
 
 export type Cell = string | number | null | undefined
 export interface CsvTable {

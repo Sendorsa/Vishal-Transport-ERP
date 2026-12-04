@@ -24,7 +24,7 @@ import { can as roleCan, hasOwnerAuthority } from "@/lib/permissions"
 import { useCan, useRole, useSession } from "@/lib/app-state"
 import { STATES } from "@/lib/constants"
 import { formatDate, todayISO } from "@/lib/format"
-import { can as canRole, ROLES, type Resource } from "@/lib/permissions"
+import { can as canRole, canExportBusinessCsv, ROLES, type Resource } from "@/lib/permissions"
 import { storageUsage } from "@/lib/storage/local-store"
 import type { ExpenseRestorePlan } from "@/lib/api/bootstrap"
 import { formatINR } from "@/lib/format"
@@ -436,8 +436,10 @@ async function downloadBackup(prefix = "vishal-erp-backup") {
  * Export Complete Database (CSV) (owner, 4 Dec 2026): the BUSINESS data as the ERP presents it — one CSV per module list
  * (readable labels, names not ids, the screens' derived figures) in a ZIP (src/lib/backup/business-export.ts), read
  * through the ERP's own API. For reading and analysis; it is not the database's tables and doesn't restore.
+ * Who sees which (owner, 4 Dec 2026): the JSON backup — Dev only (`system`); the CSV export — Dev and the Owner
+ * (canExportBusinessCsv; the API's admin.businessData refuses every other role).
  */
-function CompleteBackupButtons() {
+function CompleteBackupButtons({ json, csv }: { json: boolean; csv: boolean }) {
   const [busy, setBusy] = useState<{ kind: "json" | "csv"; text: string } | null>(null)
   const save = (blob: Blob, name: string) => {
     const a = document.createElement("a")
@@ -477,18 +479,22 @@ function CompleteBackupButtons() {
   }
   return (
     <div className="space-y-3">
+      {json && (
       <div className="space-y-1">
         <Button size="sm" onClick={() => run("json")} disabled={busy !== null}>
           <Database /> {busy?.kind === "json" ? `Exporting… ${busy.text}` : "Complete database backup (JSON)"}
         </Button>
         <p className="text-xs text-muted-foreground">Every table, every row (accounts, audit trail and settings included), checked complete before it downloads. Not included: sign-in tokens and Storage file contents.</p>
       </div>
+      )}
+      {csv && (
       <div className="space-y-1">
         <Button variant="outline" size="sm" onClick={() => run("csv")} disabled={busy !== null}>
           <Download /> {busy?.kind === "csv" ? `Exporting… ${busy.text}` : "Export Complete Database (CSV)"}
         </Button>
         <p className="text-xs text-muted-foreground">Every module&apos;s records as the ERP shows them — vehicles, customers, diesel, fuel stations, AdBlue, tyres, expenses, invoices, payments and more — one CSV per list, in one ZIP, for Excel and analysis. Restore uses the JSON backup.</p>
       </div>
+      )}
     </div>
   )
 }
@@ -512,15 +518,17 @@ function SharedDataPanel() {
         </CardHeader>
         <CardContent className="space-y-3 text-sm">
           <p className="text-xs text-muted-foreground">Reset, Clear all data and Restore from file aren&apos;t available on the shared database. Recovery uses the database&apos;s own backups.</p>
-          {roleCan(role, "system") && (
+          {canExportBusinessCsv(role) && (
             <div className="space-y-3">
-              <CompleteBackupButtons />
+              <CompleteBackupButtons json={roleCan(role, "system")} csv />
+              {roleCan(role, "system") && (
               <div className="space-y-1">
                 <Button variant="outline" size="sm" onClick={() => downloadBackup("vishal-erp-shared-export")}>
                   <Download /> Export (read-only copy)
                 </Button>
                 <p className="text-xs text-muted-foreground">The app&apos;s own format: restores into one browser. Not a complete backup — no accounts, audit trail or customer access.</p>
               </div>
+              )}
             </div>
           )}
         </CardContent>
@@ -599,6 +607,7 @@ function DataPanel() {
           <Button variant="outline" size="sm" onClick={() => downloadBackup()}>
             <Download /> Export JSON backup
           </Button>
+          {canExportBusinessCsv(role) && <CompleteBackupButtons json={false} csv />}
         </CardContent>
       </Card>
       {mayRestore && (

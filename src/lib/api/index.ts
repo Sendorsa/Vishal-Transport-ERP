@@ -22,13 +22,14 @@ import { adBlueTotals, isDirectAdBlue, NO_VENDOR_LABEL, adBlueShortfallMessage, 
 import { availabilityMessage, fillAmount, fitsTanker, isStockPool, isTankerFill, normReg, shortfallMessage, tankerAvailability, tankerOf, valueTankers, type TankerRecords } from "@/domain/tanker"
 import { STATION_PAYMENT_CATEGORY, isStationPayment, stationMonthsOf, tdsDate, tdsPaymentProblem, tdsSplit, tdsTakenOn, type StationMonthRow } from "@/domain/station-ledger"
 import { currentActor, currentRole, customerScope } from "@/lib/identity"
-import { can, canAddBrokers, canChangeAdBluePurchases, canLockExpenseMonths, canManageAdBluePayments, canSetMonthLock, expenseSectionAllowed, hasHiddenExpenseSections, hasOwnerAuthority, isAdBlueProfile, type Resource } from "@/lib/permissions"
+import { can, canAddBrokers, canChangeAdBluePurchases, canExportBusinessCsv, canLockExpenseMonths, canManageAdBluePayments, canSetMonthLock, expenseSectionAllowed, hasHiddenExpenseSections, hasOwnerAuthority, isAdBlueProfile, type Resource } from "@/lib/permissions"
 import { actorLabel, buildEvent, deletionReasonError, editedIds, matchesAudit, newestFirst, recordHistory, restorations, sinceLastReset, statusAction, unreviewedDeletions, type AuditFilter, type AuditInput } from "@/domain/audit"
 import { addMonths, format, parseISO } from "date-fns"
 import { cleanName, CREDIT, financialChanges, itemProblem, lineAmounts, masterKey, OFFICE_LABEL, paidByInvoice, paymentProblem, referenceNoun, settledOf, tdsProblem, TYRE_MASTER_LABEL, TYRE_PAYMENT_MODES, tyreTdsSplit, tyreTotals, unallocated, utrKey } from "@/domain/tyre"
 import { assignmentIndex, assignmentOn, correctedPeriods, handedOverBy, inferAssignments, isCalendarDate, movedRecords, resolveCustomers, startDateProblem, transferPeriods, type AssignmentPeriod, type AttributedRecords, type MovedRecord, type StartDateProblem } from "@/domain/assignments"
 import { endOfMonthISO, formatDate, formatINR, formatNumber, monthKey, round2, todayISO, formatLitres } from "@/lib/format"
 import { appendAuditEvent, appendAuditReviews, readAuditEvents, readAuditReviews, readCollection, readTargeted, readSettings, runInTransaction, writeCollection, writeSettings } from "@/lib/storage/local-store"
+import type { BusinessData } from "@/lib/backup/business-export"
 import type { AdBlueEntry, AdBluePayment, AdBluePurchase, AdBlueVendor, AuditEvent, Broker, BrokerAllocation, CompanyCode, CompanyScope, Expense, ExpenseImportBatch, ExpenseImportItem, ExpenseMonthLock, ExpenseSection, Customer, DieselEntry, Driver, FuelStation, IndustrialSupply, Invoice, NewEntity, TyreInvoice, TyreInvoiceItem, TyreMaster, TyreMasterKind, TyrePayment, TyreTaxType, Payment, PaymentMode, Settings, Tanker, TankerAdjustment, TankerDispense, TankerLoad, TankerTransfer, Trip, Vehicle, VehicleAssignment } from "@/lib/types"
 import { EXPENSE_COLLECTIONS, ensureSeeded, expenseRestorePlan, exportBackup, loadDemoData, loadEmptyWorkspace, parseBackup, restoreBackup, type BackupFile } from "./bootstrap"
 import { createLocalRepository, latency, newId, NotFoundError } from "./repository"
@@ -4067,6 +4068,46 @@ export const api = {
      * The full backup (all collections and settings; not the audit log). On the shared database it is a read-only
      * export for Dev (system administration) — also the rollback path: it restores into one browser.
      */
+    /**
+     * Settings → Data → Export Complete Database (CSV) (owner, 4 Dec 2026): every module's list, as the screens read it,
+     * for the business CSV export (src/lib/backup/business-export.ts builds the files in the browser). Dev and the Owner
+     * only (canExportBusinessCsv) — refused for every other role before anything is read, on both backends. Read only.
+     */
+    async businessData(): Promise<BusinessData> {
+      if (!canExportBusinessCsv(currentRole())) throw new PermissionError("Only the Owner or Dev can export the business data (CSV).")
+      const [settings, customers, vehicles, drivers, assignments, trips, diesel, fuelStations, tankers, tankerLoads, tankerDispenses, tankerTransfers, tankerAdjustments, industrialSupplies, adblue, adbluePurchases, adblueVendors, adbluePayments, tyreMasters, tyreInvoices, tyrePayments, expenses, brokers, brokerAllocations, expenseMonthLocks, invoices, payments, monthLocks] =
+        await Promise.all([
+          api.settings.get(),
+          api.customers.list(),
+          api.vehicles.list(),
+          api.drivers.list(),
+          api.assignments.list(),
+          api.trips.list(),
+          api.diesel.list(),
+          api.fuelStations.list(),
+          api.tankers.list(),
+          api.tankerLoads.list(),
+          api.tankerDispenses.list(),
+          api.tankerTransfers.list(),
+          api.tankerAdjustments.list(),
+          api.industrialSupplies.list(),
+          api.adblue.list(),
+          api.adbluePurchases.list(),
+          api.adblueVendors.list(),
+          api.adbluePayments.list(),
+          api.tyreMasters.list(),
+          api.tyreInvoices.list(),
+          api.tyrePayments.list(),
+          api.expenses.list(),
+          api.brokers.list(),
+          api.brokerAllocations.list(),
+          api.expenseMonths.list(),
+          api.invoices.list(),
+          api.payments.list(),
+          api.monthLocks.list(),
+        ])
+      return { settings, customers, vehicles, drivers, assignments, trips, diesel, fuelStations, tankers, tankerLoads, tankerDispenses, tankerTransfers, tankerAdjustments, industrialSupplies, adblue, adbluePurchases, adblueVendors, adbluePayments, tyreMasters, tyreInvoices, tyrePayments, expenses, brokers, brokerAllocations, expenseMonthLocks, invoices, payments, monthLocks }
+    },
     async exportBackup(): Promise<BackupFile> {
       await latency()
       if (requestScope() && !can(currentRole(), "system")) throw new Error("Only Dev can export the shared database.")

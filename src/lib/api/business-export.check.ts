@@ -13,7 +13,9 @@
  *      closing = the Dashboard's vendorPayables; AdBlue cost = api.adblue.list (FIFO); tanker fill at average cost;
  *      tyre totals and broker outstanding hand-checked.
  *   5. No duplicated totals: Σ of every amount column = Σ of the records; lines and allocations sum to their parents.
- *   6. Role restrictions: a role that may not read a module gets no partial export.
+ *   6. Who may export (owner, 4 Dec 2026): DEV and OWNER — the same complete export; EMP1, EMPLOYEE, TATA_ADBLUE and
+ *      ADBLUE refused by the API (api.admin.businessData) before anything is read, and the AdBlue profiles also by the
+ *      server's method list; the UI rule (canExportBusinessCsv) agrees; the Owner gets no JSON backup / system access.
  *   7. Large: 20,000 more fills — every one exported, totals equal.
  */
 import assert from "node:assert/strict"
@@ -371,9 +373,22 @@ async function main() {
   assert.equal(total("expense/broker-allocations.csv", "Amount"), sumOf(data.brokerAllocations, (a) => a.amount), "Σ broker allocations")
   assert.equal(total("operations/customers.csv", "Outstanding"), total("finance/invoices.csv", "Outstanding"), "Σ customer outstanding = Σ invoice outstanding")
 
-  /* 6. Role restrictions: never a partial export */
-  setRole("TATA_ADBLUE")
-  await assert.rejects(loadBusinessData(api), "a role that may not read every module gets no export")
+  /* 6. Who may export: DEV and OWNER; never EMP1, EMPLOYEE or the AdBlue profiles */
+  const { can, canExportBusinessCsv } = await import("@/lib/permissions")
+  const { profileCall } = await import("@/lib/server/erp/profiles")
+  const ROLE_RULES = [["DEV", true], ["OWNER", true], ["EMP1", false], ["EMPLOYEE", false], ["TATA_ADBLUE", false], ["ADBLUE", false]] as const
+  const devFiles = exp.tables.map((t) => `${t.file}:${t.rows.length}`)
+  for (const [role, allowed] of ROLE_RULES) {
+    assert.equal(canExportBusinessCsv(role), allowed, `${role}: Export CSV ${allowed ? "shown" : "hidden"} in Settings → Data`)
+    setRole(role)
+    if (allowed) {
+      const mine = businessExportZip(buildBusinessTables(await loadBusinessData(api), today), new Date())
+      assert.deepEqual(mine.tables.map((t) => `${t.file}:${t.rows.length}`), devFiles, `${role}: the same complete export`)
+    } else await assert.rejects(loadBusinessData(api), /Only the Owner or Dev can export the business data/, `${role}: the API refuses the export`)
+    // The JSON backup / restore and system administration stay Dev's: the Owner's CSV access grants none of it.
+    for (const r of ["system", "accounts"] as const) assert.equal(can(role, r), role === "DEV", `${role}: ${r} is Dev only`)
+  }
+  for (const role of ["TATA_ADBLUE", "ADBLUE"] as const) assert.equal(profileCall(role, "admin.businessData", async () => 1), null, `${role}: admin.businessData is off the server's method list`)
   setRole("DEV")
 
   /* 7. Large: 20,000 more fills, every one exported */

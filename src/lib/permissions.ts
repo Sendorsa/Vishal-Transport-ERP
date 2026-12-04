@@ -138,6 +138,13 @@ export const hasHiddenExpenseSections = (role: Role) => (HIDDEN_EXPENSE_SECTIONS
  */
 export const canLockExpenseMonths = (role: Role) => canSetMonthLock(role) && can(role, "expenses", "edit")
 
+/**
+ * Settings → Data → Export Complete Database (CSV), the business data export (owner, 4 Dec 2026): Dev and the Owner — by
+ * name, never through a shared check. Not the JSON backup / restore or any other system administration (DEV_ONLY).
+ * Checked in the UI and in the API (api.admin.businessData), which every export goes through.
+ */
+export const canExportBusinessCsv = (role: Role) => role === "DEV" || role === "OWNER"
+
 /** The AdBlue profiles (owner, 11 Nov 2026): only AdBlue and Diesel, never another module (src/lib/server/erp/profiles.ts). */
 export const isAdBlueProfile = (role: Role) => role === "TATA_ADBLUE" || role === "ADBLUE"
 
