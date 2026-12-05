@@ -18,6 +18,7 @@ import { ALLOCATION_STATUS_LABEL as ADBLUE_ALLOCATION_LABEL, allocationStatus as
 import { categoryName, invoiceViews } from "@/domain/analytics"
 import { vehicleDrivers } from "@/domain/compliance"
 import { fillMileage, previousOdometers } from "@/domain/diesel"
+import { effectiveAmount, EMI_STATUS_LABEL, loanState } from "@/domain/emi"
 import { currentDeployment } from "@/domain/drivers"
 import { BILL_STATUS_LABEL, BROKER_ENTRY_LABEL, EXPENSE_SECTIONS, allocatedFromPayment, allocatedToBill, billOutstanding, billStatus, brokerAccounts, customerOfRecord, customerOnDate, isBrokerBill, isBrokerPayment, paymentAdvance, textKey, validityOf, VALIDITY_LABEL } from "@/domain/expenses"
 import { PRICING_MODELS } from "@/domain/pricing"
@@ -31,7 +32,7 @@ import { businessUnitLabel, fuelLabel } from "@/lib/constants"
 import { csvField } from "@/lib/csv"
 import { monthKey, round2 } from "@/lib/format"
 import { roleLabel } from "@/lib/permissions"
-import type { AdBlueEntry, AdBluePayment, AdBluePurchase, AdBlueVendor, BrokerAllocation, Broker, Customer, DieselEntry, Driver, Expense, ExpenseMonthLock, ExpenseSection, FuelStation, IndustrialSupply, Invoice, MonthLock, Payment, Role, Settings, Tanker, TankerAdjustment, TankerDispense, TankerLoad, TankerTransfer, Trip, TyreInvoice, TyreMaster, TyrePayment, Vehicle, VehicleAssignment, MaintenanceInvoice, MaintenanceMaster, MileageAlert } from "@/lib/types"
+import type { AdBlueEntry, AdBluePayment, AdBluePurchase, AdBlueVendor, BrokerAllocation, Broker, Customer, DieselEntry, Driver, Expense, ExpenseMonthLock, ExpenseSection, FuelStation, IndustrialSupply, Invoice, MonthLock, Payment, Role, Settings, Tanker, TankerAdjustment, TankerDispense, TankerLoad, TankerTransfer, Trip, TyreInvoice, TyreMaster, TyrePayment, Vehicle, VehicleAssignment, MaintenanceInvoice, MaintenanceMaster, MileageAlert, EmiAdjustment, EmiDeduction, EmiLoan, EmiNotification } from "@/lib/types"
 import type { api as Api } from "@/lib/api"
 import { zipStored } from "./zip"
 
@@ -68,6 +69,8 @@ export interface BusinessData {
   invoices: Invoice[]
   payments: Payment[]
   monthLocks: MonthLock[]
+  /** Finance → EMI (5 Dec 2026): null where it isn't kept (the shared database — EMI is browser data only for now). */
+  emi: { loans: EmiLoan[]; deductions: EmiDeduction[]; adjustments: EmiAdjustment[]; notifications: EmiNotification[] } | null
 }
 
 /**
@@ -678,7 +681,7 @@ export function buildBusinessTables(d: BusinessData, today: string): CsvTable[] 
   const mTotals = (x: MaintenanceInvoice) => maintenanceTotals(x)
   const maintenanceBills = byDate(d.maintenanceInvoices)
   tables.push(
-    sheet("vehicle-service/maintenance-bills.csv", "Vehicle Service → Maintenance (register)", "Every maintenance bill (deleted bills are gone — the audit log keeps them): totals = Σ its item prices + tax.", maintenanceBills, [
+    sheet("vehicle-service/maintenance-bills.csv", "Vehicle Service → Maintenance (register)", "Every maintenance bill (deleted bills are gone — the audit log keeps them): totals = Σ its item prices + tax − its discount (taken off after GST).", maintenanceBills, [
       ["Date", (x) => x.date],
       ["Invoice", (x) => x.invoiceNo],
       ["Company", (x) => (x.office ? MAINTENANCE_OFFICE : cust(x.customerId))],
@@ -694,6 +697,11 @@ export function buildBusinessTables(d: BusinessData, today: string): CsvTable[] 
       ["CGST", (x) => mTotals(x).cgst],
       ["IGST", (x) => mTotals(x).igst],
       ["Tax", (x) => mTotals(x).tax],
+      // Discount (owner, 5 Dec 2026): taken off after GST — Total = Base + Tax − Discount Amount.
+      ["Total Before Discount", (x) => mTotals(x).beforeDiscount],
+      ["Discount Type", (x) => (x.discountType === "PERCENT" ? "Percentage" : x.discountType === "AMOUNT" ? "Fixed amount" : "")],
+      ["Discount Value", (x) => (x.discountType ? (x.discountValue ?? 0) : null)],
+      ["Discount Amount", (x) => mTotals(x).discount],
       ["Total", (x) => mTotals(x).total],
       ["Files", (x) => x.attachments.length],
       ["Remarks", (x) => x.remarks],
@@ -1020,6 +1028,78 @@ export function buildBusinessTables(d: BusinessData, today: string): CsvTable[] 
       ]
     )
   )
+
+  /* ------------------------------------------------------------------ Finance → EMI (owner, 5 Dec 2026; browser data only) */
+  if (d.emi) {
+    const e = d.emi
+    const loanOf = new Map(e.loans.map((l) => [l.id, l]))
+    const stateOf = new Map(e.loans.map((l) => [l.id, loanState(l, e.deductions.filter((x) => x.loanId === l.id), e.adjustments.filter((x) => x.loanId === l.id))]))
+    const acct = (loanId: string) => loanOf.get(loanId)?.source.loanAccountNo ?? `Unknown loan (${loanId})`
+    const loans = [...e.loans].sort((a, b) => a.source.row - b.source.row)
+    tables.push(
+      sheet("finance/emi-loans.csv", "Finance → EMI", "Every EMI loan (one row of the 'Pvt ltd loan' sheet each): the sheet's values as imported, the terms (corrections included) and the current state the EMI register shows.", loans, [
+        ["Sheet Row", (l) => l.source.row],
+        ["SL NO", (l) => l.source.serialNo],
+        ["Loan Account Number", (l) => l.source.loanAccountNo],
+        ["Debit Account", (l) => l.source.debitAccount],
+        ["Financed Amount", (l) => l.source.financedAmount],
+        ["Invoice Number", (l) => l.source.invoiceNo],
+        ["Vehicle / Description", (l) => l.source.vehicle],
+        ["Company / Reference", (l) => l.source.company],
+        ["Start Date (sheet)", (l) => l.source.startDate],
+        ["End Date (sheet)", (l) => l.source.endDate],
+        ["Pending EMI (sheet)", (l) => l.source.pendingEmi],
+        ["Amount (sheet)", (l) => l.source.amount],
+        ["Counts As Of", (l) => l.countsAsOf],
+        ["Start Date", (l) => l.startDate],
+        ["Monthly Bank Debit", (l) => l.monthlyDebit],
+        ["Original EMI Count", (l) => l.emiCount],
+        ["Initial Outstanding Balance", (l) => l.initialBalance],
+        ["Initial Balance Basis", (l) => (l.balanceBasis === "DERIVED" ? "Pending EMI × Amount (confirmed at import)" : "Entered (correction)")],
+        ["Total Deducted", (l) => stateOf.get(l.id)!.deducted],
+        ["Current Outstanding Balance", (l) => stateOf.get(l.id)!.balance],
+        ["Remaining EMIs", (l) => stateOf.get(l.id)!.remaining],
+        ["Next Due Date", (l) => stateOf.get(l.id)!.nextDue],
+        ["Status", (l) => EMI_STATUS_LABEL[stateOf.get(l.id)!.status]],
+      ]),
+      sheet("finance/emi-deductions.csv", "Finance → EMI (deductions)", "Every processed EMI, as processed (an adjusted one: its current amount in 'Amount Now').", byDate(e.deductions.map((x) => ({ ...x, date: x.dueDate }))), [
+        ["Due Date", (x) => x.dueDate],
+        ["Loan Account Number", (x) => acct(x.loanId)],
+        ["Scheduled EMI", (x) => x.scheduledAmount],
+        ["Amount Deducted", (x) => x.amount],
+        ["Amount Now (after adjustments)", (x) => effectiveAmount(x, e.adjustments)],
+        ["Balance Before", (x) => x.balanceBefore],
+        ["Balance After", (x) => x.balanceAfter],
+        ["EMIs Before", (x) => x.emisBefore],
+        ["EMIs After", (x) => x.emisAfter],
+        ["Status After", (x) => EMI_STATUS_LABEL[x.statusAfter]],
+        ["Processed At (UTC)", (x) => x.processedAt],
+      ]),
+      sheet("finance/emi-adjustments.csv", "Finance → EMI (adjustments)", "Corrections of processed EMIs: the amount the bank actually debited (the deduction itself is kept).", byDate(e.adjustments.map((x) => ({ ...x, date: x.createdAt.slice(0, 10) }))), [
+        ["Recorded At (UTC)", (x) => x.createdAt],
+        ["Loan Account Number", (x) => acct(x.loanId)],
+        ["EMI Due Date", (x) => e.deductions.find((y) => y.id === x.deductionId)?.dueDate ?? ""],
+        ["Previous Amount", (x) => x.previousAmount],
+        ["Actual Amount", (x) => x.actualAmount],
+        ["Reason", (x) => x.reason],
+      ]),
+      sheet("finance/emi-notifications.csv", "Finance → EMI Notifications", "Every EMI notification (one per processed EMI), read and unread.", byDate(e.notifications.map((x) => ({ ...x, date: x.dueDate }))), [
+        ["Deduction Date", (x) => x.dueDate],
+        ["Loan Account Number", (x) => x.loanAccountNo],
+        ["Vehicle / Description", (x) => x.vehicle],
+        ["Company / Reference", (x) => x.company],
+        ["Scheduled EMI", (x) => x.scheduledAmount],
+        ["Actual Deduction", (x) => x.amount],
+        ["Previous Balance", (x) => x.balanceBefore],
+        ["New Balance", (x) => x.balanceAfter],
+        ["Previous EMI Count", (x) => x.emisBefore],
+        ["New EMI Count", (x) => x.emisAfter],
+        ["Loan Status", (x) => EMI_STATUS_LABEL[x.status]],
+        ["Read", (x) => yes(!!x.readAt)],
+        ["Created At (UTC)", (x) => x.createdAt],
+      ])
+    )
+  }
   return tables
 }
 
@@ -1031,6 +1111,7 @@ export const NOT_IN_BUSINESS_EXPORT = [
   "The internal 'Diesel Tanker' fuel source — not a station; its fills are in fuel/diesel-entries.csv (Source = Tanker).",
   "Maintenance bill file contents — kept in Supabase Storage; listed in vehicle-service/maintenance-bill-files.csv.",
   "Supabase Auth, Storage files and database objects — see docs/DATABASE_BACKUP_AND_RESTORE.md.",
+  "Finance → EMI from the shared database — EMI is kept in each browser only for now (localhost phase) and is Dev's only; its CSVs (finance/emi-*.csv) come from Dev's browser-backend export.",
 ]
 
 const BOM = "﻿"

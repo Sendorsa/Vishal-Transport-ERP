@@ -1416,6 +1416,18 @@ async function main() {
       const listed = await call<MI[]>(OWNER, "maintenance.list")
       const noTimes = (x: MI) => ({ ...x, createdAt: "", updatedAt: "" })
       assert.deepEqual(noTimes(listed.find((x) => x.id === b.id)!), noTimes(b), "read back exactly as saved (every field through tables.ts)")
+      // A discount (owner, 5 Dec 2026), after GST: saved by the Employee through the engine; the database's generated
+      // total_amount (base + GST) and final_amount (− the discount) = the app's; an edit of it carries its reason.
+      const disc = await call<MI>(EMP, "maintenance.create", { ...body, invoiceNo: "A-18", discountType: "PERCENT", discountValue: 10 })
+      const dRow = async (id: string) =>
+        (await db.query<{ t: number; f: number; dt: string | null; dv: number; da: number }>(`select total_amount::float8 t, final_amount::float8 f, discount_type dt, discount_value::float8 dv, discount_amount::float8 da from ops.maintenance_invoices where id = $1`, [id])).rows[0]
+      assert.deepEqual(await dRow(disc.id), { t: invoiceTotals(disc).beforeDiscount, f: invoiceTotals(disc).total, dt: "PERCENT", dv: 10, da: invoiceTotals(disc).discount }, "a 10% discount: stored, and the database's totals = the app's")
+      assert.equal(invoiceTotals(disc).discount, 190.01, "10% of ₹1,900.05 = ₹190.01 (round half away)")
+      const discItems = disc.items.map((i) => ({ id: i.id, itemId: i.itemId, price: i.price }))
+      await assert.rejects(call(EMP, "maintenance.update", disc.id, { ...body, invoiceNo: "A-18", items: discItems, discountType: "AMOUNT", discountValue: 200 }), /reason for changing the discount/, "a discount change needs a reason")
+      const disc2 = await call<MI>(EMP, "maintenance.update", disc.id, { ...body, invoiceNo: "A-18", items: discItems, discountType: "AMOUNT", discountValue: 200 }, "Flat ₹200 agreed")
+      assert.deepEqual(await dRow(disc.id), { t: invoiceTotals(disc2).beforeDiscount, f: invoiceTotals(disc2).total, dt: "AMOUNT", dv: 200, da: 200 }, "edited to ₹200: the database follows")
+      assert.deepEqual(noTimes((await call<MI[]>(OWNER, "maintenance.list")).find((x) => x.id === disc.id)!), noTimes(disc2), "…and reads back exactly as saved")
       // A line removed inside the Employee's own audited edit (the item-delete guard), with the reason it needs.
       await assert.rejects(call(EMP, "maintenance.update", b.id, { ...body, items: [{ id: b.items[0].id, itemId: oil.id, price: 650.05 }] }), /reason for changing the items/, "a line removed needs a reason")
       const e = await call<MI>(EMP, "maintenance.update", b.id, { ...body, items: [{ id: b.items[0].id, itemId: oil.id, price: 650.05 }] }, "Pads were not replaced")

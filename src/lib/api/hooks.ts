@@ -51,6 +51,10 @@ export const queryKeys = {
   maintenance_masters: ["maintenance_masters"] as const,
   maintenance_invoices: ["maintenance_invoices"] as const,
   mileage_alerts: ["mileage_alerts"] as const,
+  emi_loans: ["emi_loans"] as const,
+  emi_deductions: ["emi_deductions"] as const,
+  emi_adjustments: ["emi_adjustments"] as const,
+  emi_notifications: ["emi_notifications"] as const,
   expenses: ["expenses"] as const,
   brokers: ["brokers"] as const,
   expense_month_locks: ["expense_month_locks"] as const,
@@ -219,6 +223,57 @@ export function useMileageAlerts() {
 export function useReviewMileageAlerts() {
   const invalidate = useInvalidate()
   return useMutation({ mutationFn: (ids: string[]) => api.mileageAlerts.markReviewed(ids), onSuccess: () => invalidate("mileage_alerts"), onError })
+}
+
+/* ------------------------------------------------------------------ Finance → EMI (owner, 5 Dec 2026) */
+
+/** EMI is Dev's only and lives in this browser only for now: nothing is loaded for anyone else, or on the shared database. */
+export function useEmiEnabled() {
+  const can = useCan()
+  return can("emi") && !isSharedBackend
+}
+export function useEmiLoans() {
+  const on = useEmiEnabled()
+  return useQuery({ queryKey: queryKeys.emi_loans, queryFn: () => api.emiLoans.list(), enabled: on })
+}
+export function useEmiDeductions() {
+  const on = useEmiEnabled()
+  return useQuery({ queryKey: queryKeys.emi_deductions, queryFn: () => api.emiDeductions.list(), enabled: on })
+}
+export function useEmiAdjustments() {
+  const on = useEmiEnabled()
+  return useQuery({ queryKey: queryKeys.emi_adjustments, queryFn: () => api.emiAdjustments.list(), enabled: on })
+}
+export function useEmiNotifications() {
+  const on = useEmiEnabled()
+  return useQuery({ queryKey: queryKeys.emi_notifications, queryFn: () => api.emiNotifications.list(), enabled: on })
+}
+const EMI_COLLECTIONS = ["emi_loans", "emi_deductions", "emi_adjustments", "emi_notifications"] as const
+/** Import the previewed loans (then whatever is already due is processed). */
+export function useEmiImport() {
+  const invalidate = useInvalidate()
+  return useMutation({ mutationFn: (x: { bytes: Uint8Array; file: string; countsAsOf: string; confirmBalances: boolean }) => api.emiLoans.importApply(x.bytes, x.file, x.countsAsOf, x.confirmBalances), onSuccess: () => invalidate(...EMI_COLLECTIONS), onError })
+}
+export function useEmiCorrect() {
+  const invalidate = useInvalidate()
+  return useMutation({ mutationFn: (x: { id: string; field: Parameters<typeof api.emiLoans.correct>[1]; value: unknown; reason: string }) => api.emiLoans.correct(x.id, x.field, x.value, x.reason), onSuccess: () => invalidate(...EMI_COLLECTIONS), onError })
+}
+export function useEmiAdjust() {
+  const invalidate = useInvalidate()
+  return useMutation({ mutationFn: (x: { deductionId: string; actualAmount: number; reason: string }) => api.emiDeductions.adjust(x.deductionId, x.actualAmount, x.reason), onSuccess: () => invalidate(...EMI_COLLECTIONS), onError })
+}
+export function useEmiMarkRead() {
+  const invalidate = useInvalidate()
+  return useMutation({ mutationFn: (ids: string[]) => api.emiNotifications.markRead(ids), onSuccess: () => invalidate("emi_notifications"), onError })
+}
+/** Runs the automatic processing (no toast on failure: it is retried at the next trigger). Refreshes EMI when anything was processed. */
+export function useEmiProcess() {
+  const invalidate = useInvalidate()
+  return async () => {
+    const created = await api.emiProcessing.run()
+    if (created.length) await invalidate(...EMI_COLLECTIONS)
+    return created
+  }
 }
 
 /** Owner: mark deletion events reviewed (never changes or hides the events). */

@@ -255,11 +255,21 @@ export const FIELD_LABEL: Record<string, string> = {
   paymentDate: "Paid / cleared on",
   taxType: "Type",
   policyNo: "Policy no",
+  // Finance → EMI (5 Dec 2026)
+  initialBalance: "Initial outstanding balance",
+  monthlyDebit: "Monthly bank debit",
+  emiCount: "EMI count (pending at import)",
+  firstDueDate: "First EMI after import",
+  countsAsOf: "Pending EMI counts as of",
+  // Maintenance → discount (5 Dec 2026)
+  discountType: "Discount type",
+  discountValue: "Discount (as entered, % or ₹)",
+  discountAmount: "Discount amount",
 }
-const MONEY = new Set(["amount", "rate", "totalCost", "pricePerBucket", "revenue", "baseAmount", "extraKmAmount", "bataAmount", "tollParking", "subtotal", "cgst", "sgst", "igst", "total", "tdsAmount", "emiAmount", "openingBalance", "paidAmount"])
+const MONEY = new Set(["amount", "rate", "totalCost", "pricePerBucket", "revenue", "baseAmount", "extraKmAmount", "bataAmount", "tollParking", "subtotal", "cgst", "sgst", "igst", "total", "tdsAmount", "emiAmount", "openingBalance", "paidAmount", "initialBalance", "monthlyDebit", "scheduledAmount", "balanceBefore", "balanceAfter", "previousAmount", "actualAmount", "discountAmount"])
 const LITRES = new Set(["litres", "quantityLitres", "totalLitres", "litresPerBucket"])
 const KM = new Set(["odometerKm", "closingKm", "startKm", "endKm", "distanceKm"])
-const DATES = new Set(["date", "startDate", "endDate", "dueDate", "periodFrom", "periodTo", "effectiveDate", "fitnessValidTill", "permitValidTill", "pucValidTill", "licenseValidTill", "validFrom", "validTill", "paymentDate"])
+const DATES = new Set(["date", "startDate", "endDate", "dueDate", "periodFrom", "periodTo", "effectiveDate", "fitnessValidTill", "permitValidTill", "pucValidTill", "licenseValidTill", "validFrom", "validTill", "paymentDate", "firstDueDate", "countsAsOf"])
 /** Fields holding another record's id → resolved to a name for display. */
 export const REF_KIND: Record<string, "vehicle" | "customer" | "station" | "driver"> = {
   vehicleId: "vehicle",

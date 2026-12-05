@@ -26,6 +26,7 @@ import { hasOwnerAuthority } from "@/lib/permissions"
 import { isSharedBackend } from "@/lib/api/client"
 import { useDocumentAlertCount } from "@/features/vehicles/document-alerts"
 import { alertBadgeLabel, useMileageAlertBadge } from "@/features/diesel/mileage-alerts"
+import { useEmiUnread } from "@/features/emi/emi-notifications"
 
 const GROUPS = NAV_GROUPS
 
@@ -78,6 +79,7 @@ export function AppSidebar() {
                       )}
                       {item.href === "/vehicles" && <VehicleDuesBadge />}
                       {item.href === "/diesel" && <DieselMileageBadge />}
+                      {item.href === "/emi-notifications" && <EmiUnreadBadge />}
                     </SidebarMenuItem>
                   ))}
                 </SidebarMenu>
@@ -113,6 +115,17 @@ function DieselMileageBadge() {
   return (
     <SidebarMenuBadge className="bg-red-600 text-white peer-hover/menu-button:text-white peer-data-active/menu-button:text-white" aria-label={alertBadgeLabel(b)}>
       {b.unread}
+    </SidebarMenuBadge>
+  )
+}
+
+/** EMI Notifications item (owner, 5 Dec 2026): the unread EMI notifications (hidden at 0; loaded only for Dev). */
+function EmiUnreadBadge() {
+  const unread = useEmiUnread()
+  if (!unread) return null
+  return (
+    <SidebarMenuBadge className="bg-red-600 text-white peer-hover/menu-button:text-white peer-data-active/menu-button:text-white" aria-label={`${unread} unread EMI notification${unread === 1 ? "" : "s"}`}>
+      {unread}
     </SidebarMenuBadge>
   )
 }

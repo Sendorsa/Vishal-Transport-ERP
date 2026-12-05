@@ -48,6 +48,10 @@ const STORAGE_NAME: Record<CollectionKey, string> = {
   maintenance_masters: "maintenanceMasters",
   maintenance_invoices: "maintenanceInvoices",
   mileage_alerts: "mileageAlerts",
+  emi_loans: "emiLoans",
+  emi_deductions: "emiDeductions",
+  emi_adjustments: "emiAdjustments",
+  emi_notifications: "emiNotifications",
   expenses: "expenses",
   brokers: "brokers",
   expense_month_locks: "expenseMonthLocks",
@@ -90,6 +94,10 @@ export const COLLECTION_KEYS: CollectionKey[] = [
   "maintenance_masters",
   "maintenance_invoices",
   "mileage_alerts",
+  "emi_loans",
+  "emi_deductions",
+  "emi_adjustments",
+  "emi_notifications",
 ]
 
 export interface StorageMeta {
@@ -148,6 +156,16 @@ export class StorageQuotaError extends Error {
   constructor() {
     super("Browser storage is full. Reset demo data from Settings to free space.")
   }
+}
+
+/**
+ * Drops this tab's parsed copy of some collections, so the next read comes from storage itself — what another tab
+ * wrote a moment ago included, even before its `storage` event arrives (EMI processing, under its cross-tab lock).
+ */
+export function forgetCached(keys: CollectionKey[]) {
+  if (!isBrowser() || requestScope()) return
+  for (const k of keys) browserCache.delete(`${STORAGE_PREFIX}${STORAGE_NAME[k]}`)
+  browserCache.delete(AUDIT_KEY) // the audit trail is appended to: never append to a stale copy of it
 }
 
 /* ------------------------------------------------------------------ Transactions */

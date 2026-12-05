@@ -117,7 +117,9 @@ for (const s of [OUT, ACTIVE, NOT_APPROVED, DISABLED, INVITED, UNCONFIGURED])
       const maintenancePage = r === "/maintenance" || r.startsWith("/maintenance/")
       // System → Settings (owner, 4 Dec 2026): Dev and the Owner — every page under /settings.
       const settingsPage = r === "/settings" || r.startsWith("/settings/")
-      const allowed = maintenancePage ? true : customersPage ? role !== "EMPLOYEE" : settingsPage ? role === "DEV" || role === "OWNER" : !expense.includes(r) || opens(role, r)
+      // Finance → EMI and EMI Notifications (owner, 5 Dec 2026): Dev only — every page under them.
+      const emiPage = r === "/emi" || r.startsWith("/emi/") || r === "/emi-notifications"
+      const allowed = maintenancePage ? true : customersPage ? role !== "EMPLOYEE" : emiPage ? role === "DEV" : settingsPage ? role === "DEV" || role === "OWNER" : !expense.includes(r) || opens(role, r)
       assert.equal(to(r, s), allowed ? "allow" : LANDING, `${role}: ${r} ${allowed ? "allowed" : "→ Fuel Stations"}`)
       assert.equal(to(`${r}?from=2026-11-01`, s), allowed ? "allow" : LANDING, `${role}: ${r} with a query string`)
     }
@@ -127,6 +129,8 @@ for (const s of [OUT, ACTIVE, NOT_APPROVED, DISABLED, INVITED, UNCONFIGURED])
     assert.equal(to("/maintenance-report", s), "allow", `${role}: a look-alike path isn't gated`)
     for (const r of ["/customers", "/customers/new", "/customers/cus_1", "/customers/../customers"]) assert.equal(to(r, s), role === "EMPLOYEE" ? LANDING : "allow", `${role}: ${r}`)
     assert.equal(to("/customers-report", s), "allow", `${role}: only the Customers pages are gated, not a look-alike path`)
+    for (const r of ["/emi", "/emi/emi_1", "/emi-notifications", "/emi/../emi"]) assert.equal(to(r, s), role === "DEV" ? "allow" : LANDING, `${role}: ${r} (EMI: Dev only)`)
+    assert.equal(to("/emission", s), "allow", `${role}: a look-alike path isn't gated`)
   }
   assert.ok(["/customers", "/customers/new", "/customers/x1"].every((r) => routes.includes(r)), "the three Customers pages exist")
   // System → Settings by direct URL (owner, 4 Dec 2026): DEV and OWNER allowed; EMP1, EMPLOYEE and the AdBlue profiles refused.

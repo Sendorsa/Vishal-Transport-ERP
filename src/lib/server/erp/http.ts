@@ -5,7 +5,7 @@
 import "server-only"
 import postgres from "postgres"
 import { api } from "@/lib/api"
-import { isReadMethod } from "@/lib/api/reads"
+import { isBrowserOnlyMethod, isReadMethod } from "@/lib/api/reads"
 import { getServerAuth } from "@/lib/auth/session"
 import type { RequestIdentity } from "@/lib/request-scope"
 import type { Role } from "@/lib/types"
@@ -44,6 +44,8 @@ const BLOCKED = new Set(["admin.restoreBackup", "admin.resetDemoData", "admin.cl
 /** `namespace.method` → the function and whether it writes. Only methods of the public `api` object exist here. */
 export function resolveMethod(name: unknown): { fn: (...args: unknown[]) => Promise<unknown>; write: boolean } | null {
   if (typeof name !== "string" || !/^[a-zA-Z]+\.[a-zA-Z]+$/.test(name) || BLOCKED.has(name)) return null
+  // Finance → EMI (owner, 5 Dec 2026): browser data only for now — never run on the shared database.
+  if (isBrowserOnlyMethod(name)) return null
   const [ns, method] = name.split(".")
   const group = (api as unknown as Record<string, Record<string, unknown>>)[ns]
   if (!group || !Object.hasOwn(api, ns) || !Object.hasOwn(group, method)) return null

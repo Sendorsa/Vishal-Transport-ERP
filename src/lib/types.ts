@@ -274,9 +274,18 @@ export interface MaintenanceInvoice extends BaseEntity {
   taxType: MaintenanceTaxType
   taxRate: number
   items: MaintenanceLine[]
+  /**
+   * Discount (owner, 5 Dec 2026), taken off the total AFTER GST: GST stays on the full Σ of the items. PERCENT = % of
+   * that Σ; AMOUNT = ₹. null / absent (bills saved before discounts existed) = no discount. `discountAmount` = the ₹
+   * taken off, as calculated by the API when saved (domain/maintenance.ts discountAmountOf).
+   */
+  discountType?: MaintenanceDiscountType | null
+  discountValue?: number
+  discountAmount?: number
   remarks: string
   attachments: MaintenanceAttachment[]
 }
+export type MaintenanceDiscountType = "PERCENT" | "AMOUNT"
 
 /* ----------------------------------------------------------------------------- Expense (Phase 1, browser only) */
 
@@ -618,6 +627,104 @@ export interface MileageAlert extends BaseEntity {
   reviewedBy: string | null
   resolvedAt: string | null
 }
+
+/* ----------------------------------------------------------------------------- Finance → EMI (owner, 5 Dec 2026) */
+
+/**
+ * One row of the "Pvt ltd loan" sheet exactly as imported — columns A–N only, never changed afterwards (traceability).
+ * `cells` keeps every A–N cell as Excel stored it (value text and formula), keyed by column letter.
+ */
+export interface EmiSourceRow {
+  file: string
+  sheet: string
+  row: number
+  serialNo: number | null
+  /** Column C (the sheet's group DATE), as typed; only on a group's first row. */
+  groupDate: string | null
+  loanAccountNo: string
+  debitAccount: string
+  financedAmount: number | null
+  invoiceNo: string
+  /** Column H: registration, vehicle type or a description. */
+  vehicle: string
+  startDate: string | null
+  endDate: string | null
+  pendingEmi: number | null
+  amount: number | null
+  /** Column M: company / reference. */
+  company: string
+  cells: Record<string, { value: string | null; formula: string | null }>
+}
+
+/**
+ * A loan (one sheet row). Its terms start from the sheet and change only through an audited correction; its state —
+ * current balance, remaining EMIs, next due date, status — is always calculated from the terms and the recorded
+ * deductions and adjustments (domain/emi.ts `loanState`), never stored.
+ */
+export interface EmiLoan extends BaseEntity {
+  source: EmiSourceRow
+  /** The date the sheet's PENDING EMI counts were as of (chosen in the import preview). */
+  countsAsOf: string
+  /** Outstanding at `countsAsOf`; null = not known (Needs details). */
+  initialBalance: number | null
+  /** DERIVED = PENDING EMI × AMOUNT, confirmed at import; ENTERED = set by a correction. */
+  balanceBasis: "DERIVED" | "ENTERED"
+  /** The scheduled bank debit each month; null = not known. */
+  monthlyDebit: number | null
+  /** EMIs still to be paid at `countsAsOf`. */
+  emiCount: number | null
+  /** The EMI start date: its day of the month is the debit day. null = not known (Needs details). */
+  startDate: string | null
+  /** The first scheduled debit after `countsAsOf` (null while the debit day is unknown). */
+  firstDueDate: string | null
+}
+
+/** One processed EMI. Never edited or deleted: a correction is an EmiAdjustment. Unique per (loan, due date) — `key`. */
+export interface EmiDeduction extends BaseEntity {
+  loanId: string
+  /** Idempotency key: `${loanId}|${dueDate}`. */
+  key: string
+  dueDate: string
+  scheduledAmount: number
+  amount: number
+  balanceBefore: number
+  balanceAfter: number
+  emisBefore: number
+  emisAfter: number
+  statusAfter: EmiLoanStatus
+  /** When it was processed (ISO instant). */
+  processedAt: string
+}
+
+/** A correction of a processed deduction: the amount the bank actually debited. The deduction itself is kept as it was. */
+export interface EmiAdjustment extends BaseEntity {
+  loanId: string
+  deductionId: string
+  /** The deduction's amount before this adjustment (its last adjusted amount, else as processed). */
+  previousAmount: number
+  actualAmount: number
+  reason: string
+}
+
+/** An EMI notification (one per deduction). Kept for good: reading it only sets `readAt`. */
+export interface EmiNotification extends BaseEntity {
+  loanId: string
+  deductionId: string
+  dueDate: string
+  loanAccountNo: string
+  vehicle: string
+  company: string
+  scheduledAmount: number
+  amount: number
+  balanceBefore: number
+  balanceAfter: number
+  emisBefore: number
+  emisAfter: number
+  status: EmiLoanStatus
+  readAt: string | null
+}
+
+export type EmiLoanStatus = "ACTIVE" | "COMPLETED" | "NEEDS_DETAILS" | "NEEDS_REVIEW"
 
 /* ----------------------------------------------------------------------------- Invoices */
 
@@ -1088,6 +1195,10 @@ export interface CollectionMap {
   maintenance_masters: MaintenanceMaster
   maintenance_invoices: MaintenanceInvoice
   mileage_alerts: MileageAlert
+  emi_loans: EmiLoan
+  emi_deductions: EmiDeduction
+  emi_adjustments: EmiAdjustment
+  emi_notifications: EmiNotification
   expenses: Expense
   brokers: Broker
   expense_month_locks: ExpenseMonthLock

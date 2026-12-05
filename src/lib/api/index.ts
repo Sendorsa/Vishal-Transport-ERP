@@ -28,14 +28,16 @@ import { addMonths, format, parseISO } from "date-fns"
 import { cleanName, CREDIT, financialChanges, itemProblem, lineAmounts, masterKey, OFFICE_LABEL, paidByInvoice, paymentProblem, referenceNoun, settledOf, tdsProblem, TYRE_MASTER_LABEL, TYRE_PAYMENT_MODES, tyreTdsSplit, tyreTotals, unallocated, utrKey } from "@/domain/tyre"
 import { assignmentIndex, assignmentOn, correctedPeriods, handedOverBy, inferAssignments, isCalendarDate, movedRecords, resolveCustomers, startDateProblem, transferPeriods, type AssignmentPeriod, type AttributedRecords, type MovedRecord, type StartDateProblem } from "@/domain/assignments"
 import { endOfMonthISO, formatDate, formatINR, formatNumber, monthKey, round2, todayISO, formatLitres } from "@/lib/format"
-import { appendAuditEvent, appendAuditReviews, readAuditEvents, readAuditReviews, readCollection, readTargeted, readSettings, runInTransaction, writeCollection, writeSettings } from "@/lib/storage/local-store"
+import { appendAuditEvent, appendAuditReviews, forgetCached, readAuditEvents, readAuditReviews, readCollection, readTargeted, readSettings, runInTransaction, writeCollection, writeSettings } from "@/lib/storage/local-store"
 import type { BusinessData } from "@/lib/backup/business-export"
-import type { MaintenanceAttachment, MaintenanceInvoice, MaintenanceMaster, MaintenanceMasterKind, MileageAlert } from "@/lib/types"
+import type { CollectionKey, EmiAdjustment, EmiDeduction, EmiLoan, EmiNotification, MaintenanceAttachment, MaintenanceInvoice, MaintenanceMaster, MaintenanceMasterKind, MileageAlert } from "@/lib/types"
 import { checkFill, isUnresolvedAlert } from "@/domain/mileage-alerts"
+import { correctionValue, dueDayOf, dueDeductions, effectiveAmount, EMI_FIELD_LABEL, EMI_LAST_COLUMN, EMI_SHEET, firstDueAfter, IMPORTED_OUTCOMES, isISODate, planEmiImport, type EmiCorrectable, type EmiImportPlan } from "@/domain/emi"
+import { readSheet } from "@/lib/xlsx"
 import type { AdBlueEntry, AdBluePayment, AdBluePurchase, AdBlueVendor, AuditEvent, Broker, BrokerAllocation, CompanyCode, CompanyScope, Expense, ExpenseImportBatch, ExpenseImportItem, ExpenseMonthLock, ExpenseSection, Customer, DieselEntry, Driver, FuelStation, IndustrialSupply, Invoice, NewEntity, TyreInvoice, TyreInvoiceItem, TyreMaster, TyreMasterKind, TyrePayment, TyreTaxType, Payment, PaymentMode, Settings, Tanker, TankerAdjustment, TankerDispense, TankerLoad, TankerTransfer, Trip, Vehicle, VehicleAssignment } from "@/lib/types"
 import { EXPENSE_COLLECTIONS, ensureSeeded, expenseRestorePlan, exportBackup, loadDemoData, loadEmptyWorkspace, parseBackup, restoreBackup, type BackupFile } from "./bootstrap"
 import { createLocalRepository, latency, newId, NotFoundError } from "./repository"
-import { attachmentPath, attachmentProblem, financialChanges as maintenanceChanges, invoiceTotals as maintenanceTotalsOf, lineProblem as maintenanceLineProblem, MAX_ATTACHMENTS as MAX_MAINTENANCE_FILES, OFFICE_LABEL as MAINTENANCE_OFFICE, serviceKmProblem, taxRateProblem, type MaintenanceInvoiceInput } from "@/domain/maintenance"
+import { attachmentPath, attachmentProblem, discountAmountOf as maintenanceDiscountOf, discountProblem as maintenanceDiscountProblem, financialChanges as maintenanceChanges, invoiceTotals as maintenanceTotalsOf, lineProblem as maintenanceLineProblem, MAX_ATTACHMENTS as MAX_MAINTENANCE_FILES, OFFICE_LABEL as MAINTENANCE_OFFICE, serviceKmProblem, taxRateProblem, type MaintenanceInvoiceInput } from "@/domain/maintenance"
 import { ConflictError, pendingVersions, runWithVersions } from "@/lib/versions"
 import { NeedData, requestScope } from "@/lib/request-scope"
 import type { AuditSqlFilter, AuditSqlPage } from "@/lib/server/erp/tables"
@@ -98,6 +100,11 @@ const tyrePayments = createLocalRepository("tyre_payments", "tpy") // /api/tyre-
 const maintenanceMasters = createLocalRepository("maintenance_masters", "mms") // Maintenance → Lists (suppliers, items)
 const maintenanceInvoices = createLocalRepository("maintenance_invoices", "mnt") // Maintenance bills (items and file records inside)
 const mileageAlerts = createLocalRepository("mileage_alerts", "dma") // Diesel → mileage anomaly flags (open, reviewed, cleared)
+// Finance → EMI (owner, 5 Dec 2026): browser data only for now.
+const emiLoans = createLocalRepository("emi_loans", "emi") // a loan (one sheet row): its source row and terms
+const emiDeductions = createLocalRepository("emi_deductions", "emd") // a processed EMI — never edited or deleted
+const emiAdjustments = createLocalRepository("emi_adjustments", "ema") // a correction of a processed EMI's amount
+const emiNotifications = createLocalRepository("emi_notifications", "emn") // one per processed EMI; read / unread
 const expenses = createLocalRepository("expenses", "exp") // Expense module (Phase 1: browser backend only)
 const brokers = createLocalRepository("brokers", "brk") // Broker Charges → broker list (Phase 1: browser backend only)
 const expenseMonthLocks = createLocalRepository("expense_month_locks", "eml") // Expense → locked section-months
@@ -894,6 +901,73 @@ async function syncMileageAlerts(vehicleId: string, savedId: string | null): Pro
   return note
 }
 
+/* ------------------------------------------------------------------ Finance → EMI (owner, 5 Dec 2026) */
+
+const EMI_KEYS: CollectionKey[] = ["emi_loans", "emi_deductions", "emi_adjustments", "emi_notifications"]
+
+/** EMI is Dev's only (permissions.ts, owner 5 Dec 2026) and lives in this browser only for now — refused on the shared database. */
+function assertEmi(action: "view" | "create" | "edit") {
+  if (requestScope()) throw new Error("EMI is kept in this browser only for now — it isn't available on the shared database.")
+  if (!can(currentRole(), "emi", action)) throw new PermissionError("Only Dev can use EMI.")
+}
+
+/**
+ * Every EMI write, one at a time across every open tab of this browser (Web Locks), on a fresh read of the stored EMI
+ * data and audit trail: two tabs processing the same due date can't both see it as unprocessed. (Without Web Locks —
+ * the checks' Node — calls are serialised by `tx` alone.)
+ */
+function emiWrite<T>(fn: () => Promise<T>): Promise<T> {
+  const run = () =>
+    tx(async () => {
+      forgetCached(EMI_KEYS)
+      return fn()
+    })
+  const locks = typeof navigator === "undefined" ? undefined : navigator.locks
+  return locks ? (locks.request("vt:emi", run) as Promise<T>) : run()
+}
+
+/**
+ * Processes every EMI due today or earlier (India date): one deduction, its notification and its audit event per
+ * scheduled due date — inside emiWrite. A due date already recorded (its key) is never processed again.
+ */
+async function processDueEmis(): Promise<EmiNotification[]> {
+  const today = todayISO()
+  const now = new Date().toISOString()
+  const deductions = readCollection("emi_deductions")
+  const adjustments = readCollection("emi_adjustments")
+  const taken = new Set(deductions.map((d) => d.key))
+  const created: EmiNotification[] = []
+  for (const loan of readCollection("emi_loans")) {
+    const plan = dueDeductions(loan, deductions.filter((d) => d.loanId === loan.id), adjustments.filter((a) => a.loanId === loan.id), today, taken)
+    for (const p of plan) {
+      if (taken.has(p.key)) break
+      const d = await emiDeductions.create({ ...p, processedAt: now })
+      taken.add(p.key)
+      const n = await emiNotifications.create({
+        loanId: loan.id, deductionId: d.id, dueDate: d.dueDate, loanAccountNo: loan.source.loanAccountNo, vehicle: loan.source.vehicle, company: loan.source.company,
+        scheduledAmount: d.scheduledAmount, amount: d.amount, balanceBefore: d.balanceBefore, balanceAfter: d.balanceAfter, emisBefore: d.emisBefore, emisAfter: d.emisAfter, status: d.statusAfter, readAt: null,
+      })
+      audit({ action: "CREATED", ...meta.emiDeduction(d, loan), after: d, note: `Processed automatically — due date ${formatDate(d.dueDate)} reached${d.statusAfter === "COMPLETED" ? "; loan completed" : ""}` })
+      created.push(n)
+    }
+  }
+  return created
+}
+
+/** The EMI lists for the business CSV export: null where EMI isn't kept (the shared database) or the role can't use it. */
+async function businessEmi(): Promise<BusinessData["emi"]> {
+  if (requestScope() || !can(currentRole(), "emi")) return null
+  const [loans, deductions, adjustments, notifications] = await Promise.all([api.emiLoans.list(), api.emiDeductions.list(), api.emiAdjustments.list(), api.emiNotifications.list()])
+  return { loans, deductions, adjustments, notifications }
+}
+
+async function emiImportPlan(bytes: unknown, file: unknown, countsAsOf: unknown): Promise<EmiImportPlan> {
+  if (!(bytes instanceof Uint8Array) || !bytes.length) throw new Error("Choose the EMI workbook (.xlsx).")
+  if (countsAsOf !== null && !isISODate(countsAsOf)) throw new Error("Choose the date the PENDING EMI counts were as of.")
+  const sheet = await readSheet(bytes, EMI_SHEET, EMI_LAST_COLUMN)
+  return planEmiImport(sheet, { file: typeof file === "string" && file.trim() ? file.trim() : "workbook.xlsx", countsAsOf, today: todayISO(), existing: readCollection("emi_loans") })
+}
+
 /* ------------------------------------------------------------------ Vehicle Service → Maintenance (owner, 2 / 4 Dec 2026) */
 
 /**
@@ -973,6 +1047,15 @@ function checkMaintenanceInvoice(input: MaintenanceInvoiceInput, before?: Mainte
   })
   const remarks = (typeof input.remarks === "string" ? input.remarks : "").trim()
   if (remarks.length > 2000) throw new Error("Remarks are at most 2000 characters")
+  // Discount (owner, 5 Dec 2026): after GST — % of Σ items or ₹; never negative, never above the total before discount.
+  const dType = input.discountType ?? null
+  if (dType !== null && dType !== "PERCENT" && dType !== "AMOUNT") throw new Error("Choose a percentage or a fixed-amount discount")
+  const dValue = input.discountValue ?? 0
+  if (typeof dValue !== "number") throw new Error("Enter the discount as a number")
+  const before0 = maintenanceTotalsOf({ items, taxRate: Number(input.taxRate), taxType: input.taxType })
+  const dProblem = maintenanceDiscountProblem(dType, String(dValue), before0.base, before0.beforeDiscount)
+  if (dProblem) throw new Error(dProblem)
+  const noDiscount = dType === null || dValue === 0
   return {
     invoiceNo,
     date: input.date,
@@ -985,6 +1068,9 @@ function checkMaintenanceInvoice(input: MaintenanceInvoiceInput, before?: Mainte
     taxType: input.taxType,
     taxRate: Number(input.taxRate),
     items,
+    discountType: noDiscount ? null : dType,
+    discountValue: noDiscount ? 0 : dValue,
+    discountAmount: noDiscount ? 0 : maintenanceDiscountOf(dType, dValue, before0.base),
     remarks,
     attachments: before?.attachments ?? [],
   }
@@ -1418,6 +1504,9 @@ const meta = {
   tyreMaster: (m: TyreMaster) => ({ module: "Tyre", recordType: TYRE_MASTER_LABEL[m.kind].one, recordId: m.id, label: m.name, recordDate: null }),
   maintenanceMaster: (m: MaintenanceMaster) => ({ module: "Maintenance", recordType: m.kind === "SUPPLIER" ? "Maintenance supplier" : "Maintenance item", recordId: m.id, label: m.name, recordDate: null }),
   maintenanceInvoice: (x: MaintenanceInvoice) => ({ module: "Maintenance", recordType: "Maintenance invoice", recordId: x.id, label: `${x.supplierName} · invoice ${x.invoiceNo} · ${regNo(x.vehicleId)} · ${formatDate(x.date)} · ${formatINR(maintenanceTotalsOf(x).total)}`, recordDate: x.date }),
+  emiLoan: (l: EmiLoan) => ({ module: "EMI", recordType: "EMI loan", recordId: l.id, label: `Loan ${l.source.loanAccountNo} · ${l.source.vehicle || "—"} · ${l.source.company || "—"} · row ${l.source.row}`, recordDate: null }),
+  emiDeduction: (d: EmiDeduction, l: EmiLoan | undefined) => ({ module: "EMI", recordType: "EMI deduction", recordId: d.id, label: `Loan ${l?.source.loanAccountNo ?? d.loanId} · due ${formatDate(d.dueDate)} · ${formatINR(d.amount)}`, recordDate: d.dueDate }),
+  emiAdjustment: (a: EmiAdjustment, d: EmiDeduction | undefined, l: EmiLoan | undefined) => ({ module: "EMI", recordType: "EMI adjustment", recordId: a.id, label: `Loan ${l?.source.loanAccountNo ?? a.loanId} · the ${d ? formatDate(d.dueDate) : ""} EMI · ${formatINR(a.previousAmount)} → ${formatINR(a.actualAmount)}`, recordDate: d?.dueDate ?? null }),
   mileageAlert: (a: MileageAlert) => ({ module: "Diesel", recordType: "Mileage alert", recordId: a.id, label: `${regNo(a.vehicleId)} · ${formatDate(a.date)} · ${a.recordedKmpl} km/L vs expected ${a.expectedKmpl} km/L`, recordDate: a.date }),
   maintenanceAttachment: (x: MaintenanceInvoice, a: MaintenanceAttachment) => ({ module: "Maintenance", recordType: "Maintenance attachment", recordId: a.id, label: `${a.fileName} · invoice ${x.invoiceNo} · ${regNo(x.vehicleId)}`, recordDate: x.date }),
   industrial: (x: IndustrialSupply) => ({ module: "Diesel", recordType: "Industrial supply", recordId: x.id, label: `${customerName(x.customerId)} · ${formatDate(x.date)} · ${L(x.litres)} @ ${formatINR(x.rate)} · ${x.purpose} · from ${(x.allocations ?? []).map((a) => `${tankerName(a.tankerId)} ${L(a.litres)}`).join(" + ")}`, recordDate: x.date }),
@@ -2189,7 +2278,9 @@ function eventVisible() {
   // Insurance record, an Expense month lock or an import batch (its summary covers every section). = expense_event_ok.
   const sectionOf = (e: Pick<AuditEvent, "recordType">) => EXPENSE_EVENT_SECTION[e.recordType] as ExpenseSection | undefined
   const limited = hasHiddenExpenseSections(role)
-  return (e: Pick<AuditEvent, "module" | "recordType">) => e.module !== "Expense" || (seesExpense && (!limited || (!!sectionOf(e) && expenseSectionAllowed(role, sectionOf(e)!))))
+  const seesEmi = can(role, "emi") // Finance → EMI (owner, 5 Dec 2026): its history only for Dev
+  return (e: Pick<AuditEvent, "module" | "recordType">) =>
+    (e.module !== "EMI" || seesEmi) && (e.module !== "Expense" || (seesExpense && (!limited || (!!sectionOf(e) && expenseSectionAllowed(role, sectionOf(e)!)))))
 }
 
 /**
@@ -3684,6 +3775,125 @@ export const api = {
       }),
   },
 
+  /**
+   * Finance → EMI (owner, 5 Dec 2026): Dev only, browser data only. Loans come from the EMI workbook's
+   * "Pvt ltd loan" sheet (importPlan = the preview, a read; importApply = the import). EMIs are processed automatically
+   * (emiProcessing.run — when the ERP opens, the tab comes back and the EMI pages open); nothing is ever deducted twice.
+   */
+  emiLoans: {
+    list: async () => {
+      await latency()
+      assertEmi("view")
+      return emiLoans.list()
+    },
+    importPlan: async (bytes: Uint8Array, file: string, countsAsOf: string | null) => {
+      assertEmi("create")
+      return emiImportPlan(bytes, file, countsAsOf)
+    },
+    /**
+     * Imports the preview's loans (ACTIVE, NEEDS_DETAILS, COMPLETED rows; never one imported before) once the counts'
+     * date is chosen and the derived balances are confirmed; then processes what is already due. One CREATED event per loan.
+     */
+    importApply: (bytes: Uint8Array, file: string, countsAsOf: string, confirmBalances: boolean) =>
+      emiWrite(async () => {
+        assertEmi("create")
+        if (!isISODate(countsAsOf)) throw new Error("Choose the date the PENDING EMI counts were as of. Nothing was imported.")
+        if (confirmBalances !== true) throw new Error("Confirm the initial balances (PENDING EMI × AMOUNT) first. Nothing was imported.")
+        const plan = await emiImportPlan(bytes, file, countsAsOf)
+        const rows = plan.rows.filter((r) => IMPORTED_OUTCOMES.includes(r.outcome) && r.source && r.terms)
+        if (!rows.length) throw new Error("No new loan to import — every loan row was imported before, skipped or invalid. Nothing was imported.")
+        for (const r of rows) {
+          const loan = await emiLoans.create({ source: r.source!, countsAsOf, ...r.terms! })
+          audit({ action: "CREATED", ...meta.emiLoan(loan), after: loan, note: `Imported from ${plan.file} · ${EMI_SHEET} row ${r.row}${r.serialNo !== null ? ` (SL NO ${r.serialNo})` : ""} · PENDING EMI counts as of ${formatDate(countsAsOf)}` })
+        }
+        const processed = await processDueEmis()
+        return { imported: rows.length, processed: processed.length }
+      }),
+    /** An audited correction of one term (reason required). Processed deductions are never touched. */
+    correct: (id: string, field: EmiCorrectable, value: unknown, reason: string) =>
+      emiWrite(async () => {
+        assertEmi("edit")
+        if (!(field in EMI_FIELD_LABEL)) throw new Error("This field can't be corrected.")
+        const why = deletionReasonError(reason ?? "")
+        if (why) throw new Error(why.replace("deletion", "correction"))
+        const before = readCollection("emi_loans").find((l) => l.id === id)
+        if (!before) throw new NotFoundError("EMI loan", id)
+        const v = correctionValue(field, value)
+        if ("error" in v) throw new Error(v.error)
+        if (before[field] === v.value) throw new Error(`${EMI_FIELD_LABEL[field]} is already ${String(v.value)}. Nothing was changed.`)
+        const patch: Partial<EmiLoan> = { [field]: v.value, ...(field === "initialBalance" ? { balanceBasis: "ENTERED" as const } : {}) }
+        // A start date sets the debit day; with no EMI processed yet, the first due date follows it.
+        if (field === "startDate" && !readCollection("emi_deductions").some((d) => d.loanId === id)) patch.firstDueDate = firstDueAfter(before.countsAsOf, dueDayOf(v.value as string)!)
+        const after = await emiLoans.update(id, patch)
+        audit({ action: "UPDATED", ...meta.emiLoan(after), before, after, reason: reason.trim(), note: `Corrected ${EMI_FIELD_LABEL[field].toLowerCase()}` })
+        await processDueEmis() // a completed correction may make EMIs due (e.g. a start date entered late)
+        return after
+      }),
+  },
+  emiDeductions: {
+    list: async () => {
+      await latency()
+      assertEmi("view")
+      return emiDeductions.list()
+    },
+    /**
+     * The amount the bank actually debited for a processed EMI, when it differs: an EmiAdjustment (reason required) —
+     * the deduction itself is kept exactly as processed. The loan's balance follows the adjusted amount.
+     */
+    adjust: (deductionId: string, actualAmount: number, reason: string) =>
+      emiWrite(async () => {
+        assertEmi("edit")
+        const why = deletionReasonError(reason ?? "")
+        if (why) throw new Error(why.replace("deletion", "adjustment"))
+        const d = readCollection("emi_deductions").find((x) => x.id === deductionId)
+        if (!d) throw new NotFoundError("EMI deduction", deductionId)
+        if (typeof actualAmount !== "number" || !Number.isFinite(actualAmount) || actualAmount < 0) throw new Error("Enter the amount actually debited (₹0 or more).")
+        const previousAmount = effectiveAmount(d, readCollection("emi_adjustments"))
+        const actual = round2(actualAmount)
+        if (actual === previousAmount) throw new Error(`The EMI already stands at ${formatINR(actual)}. Nothing was changed.`)
+        const a = await emiAdjustments.create({ loanId: d.loanId, deductionId: d.id, previousAmount, actualAmount: actual, reason: reason.trim() })
+        const loan = readCollection("emi_loans").find((l) => l.id === d.loanId)
+        audit({ action: "CREATED", ...meta.emiAdjustment(a, d, loan), after: a, reason: a.reason, note: `The ${formatDate(d.dueDate)} EMI corrected from ${formatINR(previousAmount)} to ${formatINR(actual)} (the deduction is kept as processed)` })
+        return a
+      }),
+  },
+  emiAdjustments: {
+    list: async () => {
+      await latency()
+      assertEmi("view")
+      return emiAdjustments.list()
+    },
+  },
+  emiNotifications: {
+    list: async () => {
+      await latency()
+      assertEmi("view")
+      return emiNotifications.list()
+    },
+    /** Marks notifications read (never deletes one). Returns how many changed. */
+    markRead: (ids: string[]) =>
+      emiWrite(async () => {
+        assertEmi("view")
+        const at = new Date().toISOString()
+        let n = 0
+        for (const id of new Set(Array.isArray(ids) ? ids : [])) {
+          const x = readCollection("emi_notifications").find((y) => y.id === id)
+          if (!x || x.readAt) continue
+          await emiNotifications.update(id, { readAt: at })
+          n++
+        }
+        return n
+      }),
+  },
+  emiProcessing: {
+    /** Processes every EMI due by today — safe to call any number of times, from any number of tabs. */
+    run: () =>
+      emiWrite(async () => {
+        assertEmi("edit")
+        return processDueEmis()
+      }),
+  },
+
   maintenanceMasters: {
     list: async () => {
       await latency()
@@ -4442,7 +4652,7 @@ export const api = {
           api.payments.list(),
           api.monthLocks.list(),
         ])
-      return { settings, customers, vehicles, drivers, assignments, trips, diesel, fuelStations, tankers, tankerLoads, tankerDispenses, tankerTransfers, tankerAdjustments, industrialSupplies, adblue, adbluePurchases, adblueVendors, adbluePayments, tyreMasters, tyreInvoices, tyrePayments, maintenanceMasters, maintenanceInvoices, mileageAlerts, expenses, brokers, brokerAllocations, expenseMonthLocks, invoices, payments, monthLocks }
+      return { settings, customers, vehicles, drivers, assignments, trips, diesel, fuelStations, tankers, tankerLoads, tankerDispenses, tankerTransfers, tankerAdjustments, industrialSupplies, adblue, adbluePurchases, adblueVendors, adbluePayments, tyreMasters, tyreInvoices, tyrePayments, maintenanceMasters, maintenanceInvoices, mileageAlerts, expenses, brokers, brokerAllocations, expenseMonthLocks, invoices, payments, monthLocks, emi: await businessEmi() }
     },
     async exportBackup(): Promise<BackupFile> {
       await latency()

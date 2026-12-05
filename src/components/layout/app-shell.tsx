@@ -9,6 +9,7 @@ import { isAdBlueProfile } from "@/lib/permissions"
 import { AppSidebar } from "./app-sidebar"
 import { AppHeader } from "./app-header"
 import { MobileNav } from "./mobile-nav"
+import { EmiAutoProcess } from "@/features/emi/emi-data"
 
 export function AppShell({ session, children }: { session: VerifiedSession | null; children: React.ReactNode }) {
   const pathname = usePathname()
@@ -38,6 +39,8 @@ export function AppShell({ session, children }: { session: VerifiedSession | nul
           </main>
         </SidebarInset>
         <MobileNav />
+        {/* Finance → EMI (owner, 5 Dec 2026): due EMIs are deducted automatically while the ERP is open (Dev only). */}
+        <EmiAutoProcess />
       </SidebarProvider>
     </SessionProvider>
   )

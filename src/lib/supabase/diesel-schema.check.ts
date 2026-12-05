@@ -9,7 +9,7 @@ import assert from "node:assert/strict"
 import { readdirSync, readFileSync } from "node:fs"
 import { PGlite } from "@electric-sql/pglite"
 import { btree_gist } from "@electric-sql/pglite/contrib/btree_gist"
-import { can, RESOURCES, type Action } from "@/lib/permissions"
+import { BROWSER_ONLY, can, RESOURCES, type Action } from "@/lib/permissions"
 import type { Role } from "@/lib/types"
 import { todayISO } from "@/lib/format"
 import { STORAGE_STANDIN } from "./storage-standin"
@@ -54,7 +54,8 @@ async function main() {
   // private.can: the rows, Dev-only resources, and delete for the Owner and Dev only (20261116000000, owner 16 Nov 2026).
   const dbCan = (role: Role, r: string, a: string) =>
     (!["accounts", "system"].includes(r) || role === "DEV") && (a !== "delete" || role === "OWNER" || role === "DEV") && perms.some((p) => p.role === role && ["*", `${r}:*`, `${r}:${a}`].includes(p.permission))
-  for (const role of roles as Role[]) for (const r of RESOURCES) for (const a of ["view", "create", "edit", "delete", "finance"] as Action[])
+  // Browser-only modules (EMI, 5 Dec 2026) have no database rows yet: compared once they move to the shared database.
+  for (const role of roles as Role[]) for (const r of RESOURCES.filter((x) => !BROWSER_ONLY.includes(x))) for (const a of ["view", "create", "edit", "delete", "finance"] as Action[])
     assert.equal(dbCan(role, r, a), can(role, r, a), `role_permissions = can(): ${role} ${r}:${a}`)
 
   /* ---------------------------------------------------------------- accounts */

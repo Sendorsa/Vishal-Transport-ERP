@@ -33,6 +33,7 @@ const SCRIPTS = new URL("../../../supabase/scripts/", import.meta.url)
 const RO = new URL("production-readonly/", SCRIPTS)
 const M1 = "20261202000100_maintenance_schema.sql"
 const M2 = "20261202000200_maintenance_storage.sql"
+const M3 = "20261205000100_maintenance_discount.sql" // invoice discount, after GST (owner, 5 Dec 2026)
 const read = (base: URL, f: string) => readFileSync(new URL(f, base), "utf8")
 
 const KEYS = ["DEV", "OWNER", "EMP", "EMP1", "TATA", "ADBLUE"] as const
@@ -193,6 +194,11 @@ async function main() {
   assert.deepEqual(stops(post), [], "36 post-apply: every CHECK OK")
   assert.deepEqual(stops(await runScript(RO, "10-adblue-vendors-post-apply.sql")), [], "10: every deletable table classified (Maintenance: invoices / attachments Owner–Dev, items Owner–Dev + audited edit)")
   assert.deepEqual(stops(await runScript(RO, "35-maintenance-preflight.sql")).map((s) => s.split(" ")[0]), ["11", "14", "15", "21"], "35 after applying: STOP only on module_resource / changed_modules already extended and on not applied yet")
+  // The discount (M3) after 36: additive; a second run stops.
+  await db.exec(read(MIG, M3))
+  await assert.rejects(db.exec(read(MIG, M3)), /already applied/, `${M3}: a second run stops`)
+  await db.exec("rollback")
+  assert.deepEqual(stops(await runScript(RO, "36-maintenance-post-apply.sql")), [], "36 still OK after the discount migration")
 
   /* ---------------------------------------------------------------- accounts, customers, vehicles, assignments */
   await db.exec(`
@@ -493,6 +499,31 @@ async function main() {
   assert.ok((await sqlAs<{ n: number }>("EMP1", `select count(*)::int n from audit.events where module = 'Maintenance'`))[0].n > 0, "EMP 1 sees Maintenance history")
   assert.equal((await sqlAs("ADBLUE", `select count(*)::int n from audit.events where module = 'Maintenance'`))[0].n, 0, "Adblue sees none")
 
+  /* ================================================================ discount (20261205000100, owner 5 Dec 2026): after GST */
+  {
+    // A bill of ₹9,999.99 at 18% (the Employee's), for the discount alone.
+    await sqlAs("EMP", createInvoice(mk("disc_1", { items: [{ id: "disc_1_li", itemId: "itm_2", name: "Engine oil change", price: 9999.99 }] })))
+    const upd = (set: string, reason?: string) => `update ops.maintenance_invoices set ${set} where id = 'disc_1'; ${ev("UPDATED", "Maintenance invoice", "disc_1", reason ? { reason } : {})}`
+    const row = async () => {
+      const r = await one(`select base_amount, cgst + sgst + igst tax, discount_type, discount_value, discount_amount, final_amount, total_amount from ops.maintenance_invoices where id = 'disc_1'`)
+      assert.equal(Number(r.total_amount), Number(r.base_amount) + Number(r.tax), "total_amount stays base + GST (before the discount)")
+      return [Number(r.base_amount), Number(r.tax), r.discount_type, Number(r.discount_value), Number(r.discount_amount), Number(r.final_amount)]
+    }
+    assert.deepEqual(await row(), [9999.99, 1800, null, 0, 0, 11799.99], "an invoice without a discount: final_amount = base + GST, as before")
+    await assert.rejects(sqlAs("EMP", upd(`discount_type = 'PERCENT', discount_value = 10, discount_amount = 1000`)), /reason \(at least 3 characters\)/, "a discount change is a money edit: reason required")
+    await sqlAs("EMP", upd(`discount_type = 'PERCENT', discount_value = 10, discount_amount = 1000`, "Workshop discount"))
+    assert.deepEqual(await row(), [9999.99, 1800, "PERCENT", 10, 1000, 10799.99], "10% of ₹9,999.99 = ₹1,000.00 (round half away); GST unchanged; final_amount = base + GST − discount")
+    await assert.rejects(sqlAs("EMP", upd(`discount_value = 10, discount_amount = 999.99`, "Wrong amount")), /maintenance_invoices_discount_ok/, "the stored ₹ must equal the % of the base")
+    await assert.rejects(sqlAs("EMP", upd(`discount_value = 100.5, discount_amount = 10049.99`, "Too much")), /maintenance_invoices_discount_ok/, "a percentage at most 100%")
+    await assert.rejects(sqlAs("EMP", upd(`discount_type = 'AMOUNT', discount_value = 11800, discount_amount = 11800`, "Too much")), /maintenance_invoices_discount_ok/, "never more than base + GST (₹11,799.99)")
+    await assert.rejects(sqlAs("EMP", upd(`discount_type = 'AMOUNT', discount_value = 10.005, discount_amount = 10.005`, "Paise")), /check constraint/, "2 decimals at most — refused, never rounded")
+    await assert.rejects(sqlAs("EMP", upd(`discount_type = null, discount_value = 0, discount_amount = 50`, "Orphan amount")), /maintenance_invoices_discount_ok/, "no ₹ off without a discount type")
+    await sqlAs("EMP", upd(`discount_type = 'AMOUNT', discount_value = 11799.99, discount_amount = 11799.99`, "Fully waived"))
+    assert.equal((await row())[5], 0, "the whole total may be discounted: ₹0")
+    await sqlAs("EMP", upd(`discount_type = null, discount_value = 0, discount_amount = 0`, "No discount after all"))
+    assert.deepEqual(await row(), [9999.99, 1800, null, 0, 0, 11799.99], "removed: back to base + GST")
+  }
+
   /* ================================================================ T-11 the duplicate-invoice warning lookup */
   await sqlAs("EMP", createInvoice(mk("dup_1", { no: "inv-001 ", vehicle: "veh_3", customer: null })))
   await sqlAs("EMP", createInvoice(mk("dup_2", { no: "INV-001", vehicle: "veh_3", customer: null })))
@@ -543,6 +574,13 @@ async function main() {
     const cdb = await build(beforeMaintenance)
     await cdb.exec(read(MIG, M1))
     await cdb.exec(read(MIG, M2))
+    // Rollback 15 (the discount): on an install without discounts, the exact state before M3.
+    const beforeDiscount = await dbState(cdb)
+    await cdb.exec(read(MIG, M3))
+    await cdb.exec(read(SCRIPTS, "15-rollback-maintenance-discount.sql"))
+    assert.equal(await dbState(cdb), beforeDiscount, "15: tables, columns, constraints and functions exactly as before the discount migration")
+    await cdb.exec(read(MIG, M3))
+    await cdb.exec(read(SCRIPTS, "15-rollback-maintenance-discount.sql"))
     await cdb.exec(rollback)
     assert.equal(await dbState(cdb), pre, "14: functions (module_resource's exact text), policies, tables, constraints, indexes, triggers and permissions as before M1")
     const preflight = async () => (await cdb.exec(read(RO, "35-maintenance-preflight.sql"))).at(-1)!.rows as Check[]
@@ -557,7 +595,7 @@ async function main() {
     assert.deepEqual(stops((await cdb.exec(read(RO, "36-maintenance-post-apply.sql"))).at(-1)!.rows as Check[]), [], "re-applied after the rollback: 36 OK")
     await cdb.close()
   }
-  console.log("maintenance db: migrations (prerequisites, idempotence, module_resource kept), roles, invoices / items, tax = calculateTax, company from assignments, month locks, deletion (no archive), attachments and Storage rules, file-cleanup queue, audit and reasons, duplicate lookup, reset and rollback: all checks passed")
+  console.log("maintenance db: migrations (prerequisites, idempotence, module_resource kept), roles, invoices / items, tax = calculateTax, company from assignments, month locks, deletion (no archive), attachments and Storage rules, file-cleanup queue, audit and reasons, discount after GST (20261205000100), duplicate lookup, reset and rollback: all checks passed")
 }
 
 main().catch((e) => {

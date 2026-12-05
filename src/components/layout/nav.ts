@@ -1,6 +1,8 @@
 import {
   ArrowLeftRight,
   BarChart3,
+  BellRing,
+  CalendarClock,
   Container,
   Droplets,
   Bus,
@@ -73,6 +75,10 @@ export const NAV_ITEMS: NavItem[] = [
   { title: "Broker Charges", short: "Broker", href: "/broker-charges", icon: Handshake, resource: "expenses", group: "Expense", tab: false, expenseSection: "BROKER" },
   { title: "Invoices", href: "/invoices", icon: FileText, resource: "invoices", group: "Finance", mobile: true },
   { title: "Payments", href: "/payments", icon: ArrowLeftRight, resource: "payments", group: "Finance" },
+  // EMI and EMI Notifications (owner, 5 Dec 2026): permission `emi` — Dev only (browser data for now).
+  // Under More on phones; the unread notifications' count is on the More tab and beside EMI Notifications.
+  { title: "EMI", href: "/emi", icon: CalendarClock, resource: "emi", group: "Finance", tab: false },
+  { title: "EMI Notifications", href: "/emi-notifications", icon: BellRing, resource: "emi", group: "Finance", tab: false },
   { title: "Reports", href: "/reports", icon: BarChart3, resource: "reports", group: "Finance" },
   { title: "Settings", href: "/settings", icon: Settings, resource: "settings", group: "System" },
   // `audit` permission: Owner, Dev and Employee.
@@ -96,7 +102,8 @@ export const showInNav = (role: Role, item: NavItem) =>
 
 /**
  * Pages the Owner sees in the sidebar besides Fuel / Vehicle Service / Audit Log: Finance → Payments (owner, 18 Nov 2026)
- * and System → Settings (owner, 4 Dec 2026 — Dev and the Owner; navFor still needs the `settings` permission).
+ * and System → Settings (owner, 4 Dec 2026 — Dev and the Owner; navFor still needs the `settings` permission). Finance →
+ * EMI and EMI Notifications are Dev's only (owner, 5 Dec 2026: the `emi` permission) — Dev sees every item anyway.
  */
 const OWNER_EXTRA_NAV = ["/payments", "/settings"]
 

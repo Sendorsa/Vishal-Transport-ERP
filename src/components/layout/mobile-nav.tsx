@@ -7,6 +7,7 @@ import { useSidebar } from "@/components/ui/sidebar"
 import { useRole } from "@/lib/app-state"
 import { cn } from "@/lib/utils"
 import { alertBadgeLabel, useMileageAlertBadge } from "@/features/diesel/mileage-alerts"
+import { useEmiUnread } from "@/features/emi/emi-notifications"
 import { isActive, mobileTabs } from "./nav"
 
 /**
@@ -22,6 +23,7 @@ export function MobileNav() {
   const tabs = mobileTabs(role)
   const inDrawer = !tabs.some((i) => isActive(pathname, i.href))
   const dieselAlerts = useMileageAlertBadge() // the sidebar's Diesel indicator (unread count / read dot), on the Diesel tab
+  const emiUnread = useEmiUnread() // EMI Notifications sit in the drawer: their unread count is on the More tab
 
   const tab = (active: boolean) =>
     cn(
@@ -54,8 +56,13 @@ export function MobileNav() {
         })}
         <li className="col-start-5">
           <button type="button" onClick={() => setOpenMobile(true)} className={tab(inDrawer)} aria-label="More: all sections">
-            <span className={icon(inDrawer)}>
+            <span className={cn(icon(inDrawer), "relative")}>
               <Menu className="size-5" />
+              {emiUnread > 0 && (
+                <span className="absolute -top-1 right-1 inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-red-600 px-1 text-[10px] font-medium text-white tabular-nums" aria-label={`${emiUnread} unread EMI notification${emiUnread === 1 ? "" : "s"}`}>
+                  {emiUnread}
+                </span>
+              )}
             </span>
             More
           </button>

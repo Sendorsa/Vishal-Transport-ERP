@@ -504,7 +504,7 @@ const maintenanceFileCols = (invoiceId: string, a: MaintenanceAttachment) => ({ 
 /**
  * Maintenance bills with their item lines (ops.maintenance_invoice_items, in line order) and file records
  * (ops.maintenance_attachments; expired uploads are never loaded). The base amount = Σ item prices (checked by the
- * database at COMMIT); CGST, SGST, IGST and the total are generated there — never written. An edit changes only the
+ * database at COMMIT); CGST, SGST, IGST, the total (base + GST) and final_amount (− the discount) are generated there — never written. An edit changes only the
  * lines that changed (a removed line is deleted inside the audited bill edit — maintenance_item_delete_guard). A file's
  * own changes (added PENDING, confirmed STORED, removed) carry their own event and never touch the bill row.
  */
@@ -526,11 +526,14 @@ const maintenanceInvoices: Spec<MaintenanceInvoice> = {
       ...base(j), invoiceNo: str(j.invoice_no), date: j.date as string, vehicleId: j.vehicle_id as string, customerId: (j.customer_id as string) ?? null, office: j.office === true,
       supplierId: j.supplier_id as string, supplierName: str(j.supplier_name), serviceKm: num(j.service_km), taxType: j.tax_type as MaintenanceInvoice["taxType"], taxRate: num(j.tax_rate),
       items: items.get(j.id) ?? [], remarks: str(j.remarks), attachments: files.get(j.id) ?? [],
+      // Discount (5 Dec 2026, migration 20261205000100): after GST; discount_amount checked against type / value by the database.
+      discountType: (j.discount_type as MaintenanceInvoice["discountType"]) ?? null, discountValue: num(j.discount_value), discountAmount: num(j.discount_amount),
     }))
   },
   cols: (x) => ({
     id: x.id, invoice_no: x.invoiceNo, date: x.date, vehicle_id: x.vehicleId, customer_id: x.customerId, office: !!x.office, supplier_id: x.supplierId, supplier_name: x.supplierName,
     service_km: x.serviceKm, tax_type: x.taxType, tax_rate: x.taxRate, base_amount: maintenanceTotals(x).base, remarks: x.remarks ?? "",
+    discount_type: x.discountType ?? null, discount_value: x.discountValue ?? 0, discount_amount: x.discountAmount ?? 0,
   }),
   async afterInsert(sql, x) {
     for (const [n, i] of x.items.entries()) await insertRow(sql, "ops.maintenance_invoice_items", maintenanceItemCols(x.id, i, n))
@@ -837,12 +840,14 @@ const expenseImportBatches: Spec<ExpenseImportBatch> = {
   },
 }
 const tankerDispenses: Spec<{ id: string; updatedAt: string; createdAt: string }> = { table: null, load: async () => [] }
+/** Finance → EMI (owner, 5 Dec 2026): browser data only for now — no table; the API refuses EMI on the shared database. */
+const browserOnly: Spec<{ id: string; updatedAt: string; createdAt: string }> = { table: null, load: async () => [] }
 
 /** Every collection the API reads, with how it is stored. FK order: parents first (deletes run in reverse). */
 export const SPECS: Record<CollectionKey, Spec<never>> = {
   customers, drivers, vehicles, vehicle_assignments: assignments, month_locks: monthLocks, fuel_stations: fuelStations, tankers,
   diesel_entries: diesel, tanker_loads: tankerLoads, tanker_transfers: tankerTransfers, tanker_adjustments: tankerAdjustments,
-  industrial_supplies: industrialSupplies, tyre_masters: tyreMasters, tyre_invoices: tyreInvoices, tyre_payments: tyrePayments, maintenance_masters: maintenanceMasters, maintenance_invoices: maintenanceInvoices, mileage_alerts: mileageAlerts, expenses: expenseEntries, brokers: expenseBrokers, broker_allocations: brokerAllocations, expense_month_locks: expenseMonthLocks, expense_import_batches: expenseImportBatches, adblue_vendors: adblueVendors, adblue_purchases: adbluePurchases, adblue_payments: adbluePayments, adblue_entries: adblueEntries, tanker_dispenses: tankerDispenses, invoices, trips, payments,
+  industrial_supplies: industrialSupplies, tyre_masters: tyreMasters, tyre_invoices: tyreInvoices, tyre_payments: tyrePayments, maintenance_masters: maintenanceMasters, maintenance_invoices: maintenanceInvoices, mileage_alerts: mileageAlerts, expenses: expenseEntries, brokers: expenseBrokers, broker_allocations: brokerAllocations, expense_month_locks: expenseMonthLocks, expense_import_batches: expenseImportBatches, adblue_vendors: adblueVendors, adblue_purchases: adbluePurchases, adblue_payments: adbluePayments, adblue_entries: adblueEntries, tanker_dispenses: tankerDispenses, emi_loans: browserOnly, emi_deductions: browserOnly, emi_adjustments: browserOnly, emi_notifications: browserOnly, invoices, trips, payments,
 } as unknown as Record<CollectionKey, Spec<never>>
 export const WRITE_ORDER: CollectionKey[] = ["customers", "drivers", "vehicles", "vehicle_assignments", "month_locks", "fuel_stations", "tankers", "diesel_entries", "tanker_loads", "tanker_transfers", "tanker_adjustments", "industrial_supplies", "adblue_vendors", "adblue_purchases", "adblue_entries", "adblue_payments", "tyre_masters", "tyre_invoices", "tyre_payments", "invoices", "trips", "payments", "tanker_dispenses",
   // Expense (Phase 2B) — appended, so no existing module's order changes; FK order: batch → broker → entry → lock.

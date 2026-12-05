@@ -85,7 +85,7 @@ export function MaintenanceMonthlySheet() {
         <StatsCard label="Total Maintenance Items" icon={Wrench} value={items} hint={period} />
         <StatsCard label="Total Base Amount" icon={IndianRupee} value={formatINR(t.base)} hint={period} info="Σ item prices of the invoices shown." />
         <StatsCard label="Total Tax" icon={Percent} value={formatINR(t.tax)} hint={`SGST ${formatINR(t.sgst)} · CGST ${formatINR(t.cgst)} · IGST ${formatINR(t.igst)}`} />
-        <StatsCard label="Total Maintenance Expenditure" icon={Sigma} value={formatINR(t.total)} hint={office ? `Customers ${formatINR(t.total - office)} · ${OFFICE_LABEL} ${formatINR(office)}` : `${period} · base + tax`} prominent className="col-span-2 lg:col-span-1" />
+        <StatsCard label="Total Maintenance Expenditure" icon={Sigma} value={formatINR(t.total)} hint={office ? `Customers ${formatINR(t.total - office)} · ${OFFICE_LABEL} ${formatINR(office)}` : `${period} · base + tax${t.discount ? ` − discount ${formatINR(t.discount)}` : ""}`} info="Σ of the invoices shown: base amount + tax − discount (each invoice's discount is taken off after GST)." prominent className="col-span-2 lg:col-span-1" />
       </div>
 
       <div className="grid grid-cols-2 gap-2 md:flex md:flex-wrap md:items-center">
@@ -123,7 +123,12 @@ export function MaintenanceMonthlySheet() {
             { id: "items", header: "Items", sortValue: (v) => v.items.length, cell: (v) => <div className="max-w-64 text-xs whitespace-normal">{v.items.map((i) => i.itemName).join(" · ")}</div>, footer: `${items} items` },
             { id: "base", header: "Base", align: "right", sortValue: (v) => v.totals.base, cell: (v) => inr(v.totals.base), footer: inr(t.base) },
             { id: "tax", header: "Tax", align: "right", hideOnMobile: true, sortValue: (v) => v.totals.tax, cell: (v) => <div><div>{inr(v.totals.tax)}</div><div className="text-xs text-muted-foreground">{v.taxType === "IGST" ? "IGST" : "SGST + CGST"} {formatNumber(v.taxRate, 2)}%</div></div>, footer: inr(t.tax) },
-            { id: "total", header: "Total", align: "right", sortValue: (v) => v.totals.total, cell: (v) => <span className="num font-medium">{formatINR(v.totals.total)}</span>, footer: inr(t.total) },
+            { id: "total", header: "Total", align: "right", sortValue: (v) => v.totals.total, cell: (v) => (
+                <div>
+                  <div className="num font-medium">{formatINR(v.totals.total)}</div>
+                  {v.totals.discount > 0 && <div className="num text-xs text-muted-foreground">− {formatINR(v.totals.discount)} discount</div>}
+                </div>
+              ), footer: inr(t.total) },
           ]}
         />
       </section>
@@ -152,6 +157,8 @@ function SpendTable({ title, header, rows, total }: { title: string; header: str
           { id: "name", header, sortValue: (r) => r.label, cell: (r) => <div>{r.key === OFFICE_FILTER ? <OfficeBadge /> : <span className="font-medium">{r.label}</span>}<div className="text-xs text-muted-foreground">{r.invoices} invoice{r.invoices === 1 ? "" : "s"}</div></div>, footer: "Total" },
           { id: "base", header: "Base", align: "right", sortValue: (r) => r.base, cell: (r) => inr(r.base), footer: inr(total.base) },
           { id: "tax", header: "Tax", align: "right", sortValue: (r) => r.tax, cell: (r) => inr(r.tax), footer: inr(total.tax) },
+          // Discount (5 Dec 2026), taken off after GST: shown only when the month has one, so Base + Tax − Discount = Total.
+          ...(total.discount ? [{ id: "discount", header: "Discount", align: "right" as const, sortValue: (r: SpendRow) => r.discount, cell: (r: SpendRow) => (r.discount ? `− ${formatINR(r.discount)}` : "—"), footer: `− ${formatINR(total.discount)}` }] : []),
           { id: "total", header: "Total", align: "right", sortValue: (r) => r.total, cell: (r) => <span className="num font-medium">{formatINR(r.total)}</span>, footer: inr(total.total) },
         ]}
       />

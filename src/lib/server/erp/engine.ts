@@ -30,6 +30,8 @@ const KEY: Record<CollectionKey, string> = {
   vehicle_assignments: "vt:vehicleAssignments", month_locks: "vt:monthLocks", fuel_stations: "vt:fuelStations", adblue_purchases: "vt:adBluePurchases", adblue_vendors: "vt:adBlueVendors", tanker_loads: "vt:tankerLoads",
   tanker_dispenses: "vt:tankerDispenses", tankers: "vt:tankers", tanker_transfers: "vt:tankerTransfers", tanker_adjustments: "vt:tankerAdjustments", industrial_supplies: "vt:industrialSupplies", tyre_masters: "vt:tyreMasters", tyre_invoices: "vt:tyreInvoices", tyre_payments: "vt:tyrePayments", expenses: "vt:expenses", brokers: "vt:brokers", expense_month_locks: "vt:expenseMonthLocks", expense_import_batches: "vt:expenseImportBatches", broker_allocations: "vt:brokerAllocations", adblue_payments: "vt:adBluePayments", invoices: "vt:invoices", payments: "vt:payments",
   maintenance_masters: "vt:maintenanceMasters", maintenance_invoices: "vt:maintenanceInvoices", mileage_alerts: "vt:mileageAlerts",
+  // Finance → EMI (owner, 5 Dec 2026): browser data only for now — never read or written on the shared database.
+  emi_loans: "vt:emiLoans", emi_deductions: "vt:emiDeductions", emi_adjustments: "vt:emiAdjustments", emi_notifications: "vt:emiNotifications",
 }
 const COLLECTION_OF = new Map(Object.entries(KEY).map(([k, v]) => [v, k as CollectionKey]))
 const SETTINGS = "vt:settings"

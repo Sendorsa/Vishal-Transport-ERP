@@ -180,6 +180,12 @@ export function MaintenanceInvoiceDetail({ id, fromSheet }: { id: string; fromSh
                   <Row label={`CGST ${formatNumber(half, 2)}%`} value={t.cgst} />
                 </>
               )}
+              {t.discount > 0 && (
+                <>
+                  <Row label="Total before discount" value={t.beforeDiscount} />
+                  <Row label={`Discount${v.discountType === "PERCENT" ? ` ${formatNumber(v.discountValue ?? 0, 2)}%` : ""} (after GST)`} value={-t.discount} />
+                </>
+              )}
               <div className="flex items-baseline justify-between border-t pt-2">
                 <span className="font-semibold">Total</span>
                 <span className="num text-lg font-semibold">{formatINR(t.total)}</span>

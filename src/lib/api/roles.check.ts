@@ -23,13 +23,16 @@ async function main() {
       assert.ok(can("DEV", r, a), `DEV has ${r}:${a}`) // Dev: everything
       // The Owner: every business module — Expense too since 28 Nov 2026 (view / add / edit / delete, every section) —
       // never a Dev-only resource (account / system administration). Maintenance too since 4 Dec 2026 (owner).
-      assert.equal(can("OWNER", r, a), !DEV_ONLY.includes(r), `OWNER ${r}:${a}`)
+      assert.equal(can("OWNER", r, a), !DEV_ONLY.includes(r) && r !== "emi", `OWNER ${r}:${a}`) // EMI: Dev only (owner, 5 Dec 2026)
       // The Employee (owner, 5 Nov 2026): exactly the Owner, except Settings — (16 Nov 2026) deleting nothing — and
       // Expense, which stays unreleased for it (owner, 28 Nov 2026).
-      assert.equal(can("EMPLOYEE", r, a), can("OWNER", r, a) && r !== "settings" && a !== "delete" && r !== "expenses", `EMPLOYEE ${r}:${a}`)
+      // EMI (owner, 5 Dec 2026): the Owner and Dev only.
+      assert.equal(can("EMPLOYEE", r, a), can("OWNER", r, a) && r !== "settings" && a !== "delete" && r !== "expenses" && r !== "emi", `EMPLOYEE ${r}:${a}`)
     }
   assert.deepEqual([...DEV_ONLY], ["accounts", "system"])
-  assert.deepEqual([...UNRELEASED], ["expenses"], "unreleased: Expense (Dev, the Owner and EMP 1); Maintenance released 4 Dec 2026")
+  assert.deepEqual([...UNRELEASED], ["expenses", "emi"], "unreleased: Expense (Dev, the Owner and EMP 1) and EMI (Dev only, owner 5 Dec 2026); Maintenance released 4 Dec 2026")
+  for (const role of ["OWNER", "EMPLOYEE", "EMP1", "TATA_ADBLUE", "ADBLUE"] as const) for (const a of actions) assert.equal(can(role, "emi", a), false, `${role} has no emi:${a}`)
+  for (const a of actions) assert.ok(can("DEV", "emi", a), `DEV has emi:${a}`)
   for (const a of actions) assert.ok(can("OWNER", "expenses", a), `OWNER has expenses:${a}`)
   for (const role of ["EMPLOYEE", "TATA_ADBLUE", "ADBLUE"] as const) for (const a of actions) assert.equal(can(role, "expenses", a), false, `${role} has no expenses:${a}`)
   // Taking Expense off the payments permission changed nothing for Payments.
@@ -95,8 +98,10 @@ async function main() {
   // Finance → Payments for the Owner (owner, 18 Nov 2026) — Invoices and Reports stay hidden; the Employee unchanged.
   // Operations → Vehicles for the Owner and the Employee (21 Nov 2026) — Customers and Trips stay hidden.
   // System → Settings for the Owner (owner, 4 Dec 2026): Dev and the Owner see it; the Employee, EMP 1 and the AdBlue profiles never.
-  assert.deepEqual(shown("OWNER"), ["Customers", "Vehicles", "Drivers", ...fuel, "Tyre", "Maintenance", ...expense, "Payments", "Settings", "Audit Log"], "OWNER sidebar: Operations → Vehicles + Drivers + Fuel + Vehicle Service → Tyre, Maintenance (4 Dec 2026) + Expense (all five, 28 Nov 2026) + Finance → Payments + Settings + Audit Log; no other item")
+  // Finance → EMI and EMI Notifications are Dev's only (owner, 5 Dec 2026): never the Owner, the Employee, EMP 1 or the AdBlue profiles.
+  assert.deepEqual(shown("OWNER"), ["Customers", "Vehicles", "Drivers", ...fuel, "Tyre", "Maintenance", ...expense, "Payments", "Settings", "Audit Log"], "OWNER sidebar: Operations → Vehicles + Drivers + Fuel + Vehicle Service → Tyre, Maintenance (4 Dec 2026) + Expense (all five, 28 Nov 2026) + Finance → Payments + Settings + Audit Log; no other item (no EMI)")
   assert.deepEqual(shown("OWNER"), ["Customers", "Vehicles", "Drivers", "Fuel Stations", "Diesel", "Diesel Tankers", "AdBlue", "Tyre", "Maintenance", "Road Tax", "Insurance", "Fitness", "Fines", "Broker Charges", "Payments", "Settings", "Audit Log"])
+  assert.ok(shown("DEV").includes("EMI") && shown("DEV").includes("EMI Notifications"), "Dev: EMI and EMI Notifications")
   {
     const { navFor } = await import("@/components/layout/nav")
     const SETTINGS: [Role, boolean][] = [["DEV", true], ["OWNER", true], ["EMP1", false], ["EMPLOYEE", false], ["TATA_ADBLUE", false], ["ADBLUE", false]]

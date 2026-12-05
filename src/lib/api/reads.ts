@@ -7,3 +7,6 @@
 const READS = new Set(["restorePlan", "localExpenseCounts", "list", "get", "page", "options", "listMonth", "listVehicle", "listTankerFills", "summary", "lastRates", "stationMonths", "dashboard", "figures", "history", "editedIds", "unreviewedDeletions", "checkRestore", "exportBackup", "businessData", "importPlan", "rollbackPlan"])
 
 export const isReadMethod = (ns: string, method: string) => READS.has(method) || (ns === "settings" && method === "get")
+
+/** Finance → EMI (owner, 5 Dec 2026): browser data only for now — the shared database's method list never runs these. */
+export const isBrowserOnlyMethod = (name: string) => /^emi[A-Z]\w*\./.test(name)

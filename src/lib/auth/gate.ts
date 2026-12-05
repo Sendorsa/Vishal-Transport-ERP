@@ -49,6 +49,9 @@ const UNRELEASED_PAGES: [string, (role: Role) => boolean][] = [
   // System → Settings (owner, 4 Dec 2026): Dev and the Owner — the `settings` permission; never the Employee, EMP 1 or the
   // AdBlue profiles. Every page under /settings (User accounts too: its management stays Dev-only in its server actions).
   ["/settings", (r) => can(r, "settings")],
+  // Finance → EMI and EMI Notifications (owner, 5 Dec 2026): Dev only — the `emi` permission; every page under them.
+  ["/emi", (r) => can(r, "emi")],
+  ["/emi-notifications", (r) => can(r, "emi")],
 ]
 export const unreleasedPageAllowed = (role: Role | null | undefined, pathname: string) =>
   UNRELEASED_PAGES.every(([prefix, allowed]) => !(pathname === prefix || pathname.startsWith(`${prefix}/`)) || (!!role && allowed(role)))

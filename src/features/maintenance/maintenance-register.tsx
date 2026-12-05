@@ -132,8 +132,8 @@ export function MaintenanceRegister() {
         <StatsCard
           label="Invoice Total"
           value={formatINR(totals.total)}
-          hint={office ? `Customers ${formatINR(totals.total - office)} · ${OFFICE_LABEL} ${formatINR(office)}` : `Base ${formatINR(totals.base)} + tax ${formatINR(totals.tax)}`}
-          info={`${monthLabel(month)} only. Σ of the shown invoices: base amount (Σ item prices) + SGST + CGST + IGST. ${OFFICE_LABEL} invoices count here, never in a customer's total.`}
+          hint={office ? `Customers ${formatINR(totals.total - office)} · ${OFFICE_LABEL} ${formatINR(office)}` : `Base ${formatINR(totals.base)} + tax ${formatINR(totals.tax)}${totals.discount ? ` − discount ${formatINR(totals.discount)}` : ""}`}
+          info={`${monthLabel(month)} only. Σ of the shown invoices: base amount (Σ item prices) + SGST + CGST + IGST − discount (taken off after GST). ${OFFICE_LABEL} invoices count here, never in a customer's total.`}
           icon={IndianRupee}
           prominent
         />
@@ -275,7 +275,12 @@ export function MaintenanceRegister() {
               ),
               footer: <span className="num">{formatINR(totals.tax)}</span>,
             },
-            { id: "total", header: "Total", align: "right", sortValue: (v) => v.totals.total, cell: (v) => <span className="num font-medium">{formatINR(v.totals.total)}</span>, footer: <span className="num">{formatINR(totals.total)}</span> },
+            { id: "total", header: "Total", align: "right", sortValue: (v) => v.totals.total, cell: (v) => (
+                <div>
+                  <div className="num font-medium">{formatINR(v.totals.total)}</div>
+                  {v.totals.discount > 0 && <div className="num text-xs text-muted-foreground">− {formatINR(v.totals.discount)} discount</div>}
+                </div>
+              ), footer: <span className="num">{formatINR(totals.total)}</span> },
             {
               id: "files",
               header: "Files",

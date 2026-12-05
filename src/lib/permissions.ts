@@ -17,6 +17,7 @@ export const RESOURCES = [
   "expenses", // Expense: Road Tax, Insurance, Fitness, Fines, Broker Charges (owner, 25 Nov 2026) — Dev, the Owner and EMP 1 only (UNRELEASED_ROLES)
   "invoices",
   "payments",
+  "emi", // Finance → EMI and EMI Notifications (owner, 5 Dec 2026) — Dev only (UNRELEASED_ROLES, owner 5 Dec 2026); browser data only (BROWSER_ONLY)
   "reports",
   "settings",
   "audit", // central Audit Log — view only; Owner, Dev and Employee
@@ -39,14 +40,22 @@ export const DEV_ONLY: readonly Resource[] = ["accounts", "system"]
  * view / add / edit through BUSINESS_ACCESS / EMPLOYEE_ACCESS, delete stays Owner / Dev (canDelete), the AdBlue
  * profiles have none — migration 20261202000100 adds the matching `maintenance:*` rows.
  */
-export const UNRELEASED: readonly Resource[] = ["expenses"]
+export const UNRELEASED: readonly Resource[] = ["expenses", "emi"]
 /**
  * The roles an unreleased module is released to (then within their map). Expense: Dev; the Owner — every section, view /
  * add / edit / delete (owner, 28 Nov 2026; BUSINESS_ACCESS already lists expenses:*); EMP 1 — view and edit of Road Tax,
  * Fitness, Fines and Broker Charges only (owner, 28 Nov 2026; HIDDEN_EXPENSE_SECTIONS). Never the Employee or the AdBlue
  * profiles. Imports and import rollbacks stay Dev's (checked by name in the API).
  */
-const UNRELEASED_ROLES: Partial<Record<Resource, readonly Role[]>> = { expenses: ["DEV", "OWNER", "EMP1"] }
+// EMI (owner, 5 Dec 2026): Dev only — never the Owner, the Employee, EMP 1 or the AdBlue profiles.
+const UNRELEASED_ROLES: Partial<Record<Resource, readonly Role[]>> = { expenses: ["DEV", "OWNER", "EMP1"], emi: ["DEV"] }
+
+/**
+ * Modules whose data lives only in the browser for now (EMI, owner 5 Dec 2026: build and test on localhost first). The
+ * shared database has no table and no `role_permissions` rows for them (check:supabase-diesel compares every other
+ * resource with the database); the server's method list refuses their API and the API refuses them on the server.
+ */
+export const BROWSER_ONLY: readonly Resource[] = ["emi"]
 
 /** Every business module, every action — the Owner's list. Excludes the Dev-only resources. */
 const BUSINESS_ACCESS: Permission[] = RESOURCES.filter((r) => !DEV_ONLY.includes(r)).map((r) => `${r}:*` as const)

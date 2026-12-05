@@ -21,7 +21,7 @@ import { calculateTax, calculateTripRevenue, fyLabel } from "@/domain/pricing"
 import { round2, toISODate, todayISO } from "@/lib/format"
 import { defaultRepairTypes } from "@/domain/tyre"
 import { CONFIRMED_TANKERS } from "@/domain/tanker"
-import type {
+import type { EmiAdjustment, EmiDeduction, EmiLoan, EmiNotification,
   BusinessUnit,
   CompanyCode,
   Broker,
@@ -432,6 +432,11 @@ const MAINT_WORK = [
 
 export interface SeedData {
   settings: Settings
+  // Finance → EMI (5 Dec 2026): never demo data — always empty.
+  emi_loans: EmiLoan[]
+  emi_deductions: EmiDeduction[]
+  emi_adjustments: EmiAdjustment[]
+  emi_notifications: EmiNotification[]
   customers: Customer[]
   vehicles: Vehicle[]
   drivers: Driver[]
@@ -913,5 +918,5 @@ export function generateSeedData(today = new Date(), seed = 20260405): SeedData 
     })
   }
 
-  return { settings, customers, vehicles, drivers, trips, diesel_entries: diesel, adblue_entries: [], vehicle_assignments: [], month_locks: [], fuel_stations: structuredClone(DEFAULT_FUEL_STATIONS), adblue_purchases: [], adblue_vendors: [], tanker_loads: [], tanker_dispenses: [], tankers: [], tanker_transfers: [], tanker_adjustments: [], industrial_supplies: [], tyre_masters: defaultRepairTypes(today.toISOString()), tyre_invoices: [], tyre_payments: [], maintenance_masters: [], maintenance_invoices: [], mileage_alerts: [], expenses: [], brokers: [], expense_month_locks: [], expense_import_batches: [], broker_allocations: [], adblue_payments: [], invoices, payments }
+  return { settings, customers, vehicles, drivers, trips, diesel_entries: diesel, adblue_entries: [], vehicle_assignments: [], month_locks: [], fuel_stations: structuredClone(DEFAULT_FUEL_STATIONS), adblue_purchases: [], adblue_vendors: [], tanker_loads: [], tanker_dispenses: [], tankers: [], tanker_transfers: [], tanker_adjustments: [], industrial_supplies: [], tyre_masters: defaultRepairTypes(today.toISOString()), tyre_invoices: [], tyre_payments: [], maintenance_masters: [], maintenance_invoices: [], mileage_alerts: [], emi_loans: [], emi_deductions: [], emi_adjustments: [], emi_notifications: [], expenses: [], brokers: [], expense_month_locks: [], expense_import_batches: [], broker_allocations: [], adblue_payments: [], invoices, payments }
 }

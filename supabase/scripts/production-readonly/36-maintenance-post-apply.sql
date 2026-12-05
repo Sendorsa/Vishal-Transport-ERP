@@ -16,9 +16,11 @@ from (values
       (select coalesce(string_agg(role::text || ':' || permission, ', ' order by role::text), 'none') from core.role_permissions where permission like 'maintenance%')),
   (4, 'CHECK', 'module_resource: Maintenance added, Tyre and the fallback unchanged', 'maintenance · tyres · audit',
       (xpath('/row/c/text()', query_to_xml('select private.module_resource(''Maintenance'') || '' · '' || private.module_resource(''Tyre'') || '' · '' || private.module_resource(''No such module'') as c', false, true, '')))[1]::text),
-  (5, 'CHECK', 'Maintenance functions = repository (fingerprint of all 17)', '17 · f2c0e73ebc5fdcfb9bfccab772d3f0bc',
-      (select count(*) || ' · ' || md5(string_agg(p.proname || ':' || md5(p.prosrc), ',' order by p.proname)) from pg_proc p join pg_namespace n on n.oid = p.pronamespace
-       where n.nspname = 'private' and p.proname like 'maintenance%')),
+  -- Two repository states: after 20261202000100 / 0200, and after 20261205000100 (the discount extends maintenance_edit_reason).
+  (5, 'CHECK', 'Maintenance functions = repository (fingerprint of all 17; with or without the discount migration 20261205000100)', 'repository',
+      (select case fp when '17 · f2c0e73ebc5fdcfb9bfccab772d3f0bc' then 'repository' when '17 · acf02af78e6d290640d6dd4685262ed3' then 'repository' else fp end
+       from (select count(*) || ' · ' || md5(string_agg(p.proname || ':' || md5(p.prosrc), ',' order by p.proname)) fp from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+             where n.nspname = 'private' and p.proname like 'maintenance%') x)),
   (6, 'CHECK', 'triggers on the Maintenance tables', '18',
       (select count(*)::text from pg_trigger t join pg_class c on c.oid = t.tgrelid join pg_namespace n on n.oid = c.relnamespace
        where n.nspname = 'ops' and c.relname like 'maintenance%' and not t.tgisinternal)),

@@ -12,10 +12,10 @@
  */
 import { calculateTax } from "@/domain/pricing"
 import { masterKey } from "@/domain/tyre"
-import { round2 } from "@/lib/format"
-import type { MaintenanceAttachment, MaintenanceInvoice, MaintenanceTaxType } from "@/lib/types"
+import { formatINR, round2 } from "@/lib/format"
+import type { MaintenanceAttachment, MaintenanceDiscountType, MaintenanceInvoice, MaintenanceTaxType } from "@/lib/types"
 
-export type { MaintenanceAttachment, MaintenanceInvoice, MaintenanceLine, MaintenanceMaster, MaintenanceMasterKind, MaintenanceTaxType } from "@/lib/types"
+export type { MaintenanceAttachment, MaintenanceDiscountType, MaintenanceInvoice, MaintenanceLine, MaintenanceMaster, MaintenanceMasterKind, MaintenanceTaxType } from "@/lib/types"
 
 /** What the API saves for a bill (the form's values); the company, names and line ids are set by the API. */
 export interface MaintenanceInvoiceInput {
@@ -30,6 +30,9 @@ export interface MaintenanceInvoiceInput {
   taxRate: number
   /** `id` = a saved line kept by an edit (its stored item name stays unless the item changes). */
   items: { id?: string; itemId: string; price: number }[]
+  /** No discount: null / absent (or a value of 0). The ₹ amount is calculated by the API, never taken from the form. */
+  discountType?: MaintenanceDiscountType | null
+  discountValue?: number
   remarks?: string
 }
 
@@ -40,32 +43,76 @@ export const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
 export const MAX_ATTACHMENTS = 10
 
 export interface MaintenanceTotals {
+  /** Σ item prices — the taxable amount (a discount never changes it: it comes off after GST). */
   base: number
   cgst: number
   sgst: number
   igst: number
   tax: number
+  /** base + tax. */
+  beforeDiscount: number
+  /** ₹ taken off after GST (0 = none). */
+  discount: number
+  /** The invoice total: beforeDiscount − discount. */
   total: number
 }
 
-/** The invoice's figures from its item prices, tax type and rate (calculateTax: the same rounding as Tyre). */
-export function maintenanceTotals(prices: number[], taxRate: number, taxType: MaintenanceTaxType): MaintenanceTotals {
+export const DISCOUNT_TYPE_LABEL: Record<MaintenanceDiscountType, string> = { PERCENT: "Percentage (%)", AMOUNT: "Fixed amount (₹)" }
+
+/** The ₹ a discount takes off: PERCENT = round2(Σ items × % / 100); AMOUNT = the ₹ entered. 0 without one. */
+export function discountAmountOf(type: MaintenanceDiscountType | null | undefined, value: number | null | undefined, base: number) {
+  const v = Number.isFinite(value) && value! > 0 ? value! : 0
+  if (!type || !v) return 0
+  return type === "PERCENT" ? round2((base * v) / 100) : round2(v)
+}
+
+/**
+ * The invoice's figures from its item prices, tax type and rate (calculateTax: the same rounding as Tyre) and its
+ * discount — taken off AFTER GST (owner, 5 Dec 2026): GST is on the full Σ of the items; total = base + GST − discount.
+ */
+export function maintenanceTotals(prices: number[], taxRate: number, taxType: MaintenanceTaxType, discount?: { type?: MaintenanceDiscountType | null; value?: number | null }): MaintenanceTotals {
   const base = round2(prices.reduce((t, p) => t + (Number.isFinite(p) ? p : 0), 0))
   const rate = Number.isFinite(taxRate) && taxRate >= 0 ? taxRate : 0
   const t = calculateTax(base, rate, taxType === "CGST_SGST")
-  return { base, cgst: t.cgst, sgst: t.sgst, igst: t.igst, tax: round2(t.cgst + t.sgst + t.igst), total: t.total }
+  const off = discountAmountOf(discount?.type, discount?.value, base)
+  return { base, cgst: t.cgst, sgst: t.sgst, igst: t.igst, tax: round2(t.cgst + t.sgst + t.igst), beforeDiscount: t.total, discount: off, total: round2(t.total - off) }
 }
-export const invoiceTotals = (x: Pick<MaintenanceInvoice, "items" | "taxRate" | "taxType">) => maintenanceTotals(x.items.map((i) => i.price), x.taxRate, x.taxType)
+export const invoiceTotals = (x: Pick<MaintenanceInvoice, "items" | "taxRate" | "taxType" | "discountType" | "discountValue">) =>
+  maintenanceTotals(
+    x.items.map((i) => i.price),
+    x.taxRate,
+    x.taxType,
+    { type: x.discountType, value: x.discountValue }
+  )
+
+/**
+ * Why a discount can't be saved, or null: a number of 0 or more with up to 2 decimals (never negative); a percentage at
+ * most 100%; never more than the invoice total before the discount (`beforeDiscount`).
+ */
+export function discountProblem(type: MaintenanceDiscountType | null | undefined, value: string, base: number, beforeDiscount: number): string | null {
+  if (!type || value.trim() === "") return null // no discount
+  const n = money(value)
+  if (Number.isNaN(n)) return "Enter the discount as a number — 0 or more, up to 2 decimals"
+  if (type === "PERCENT" && n > 100) return "A percentage discount can't be more than 100%"
+  const off = discountAmountOf(type, n, base)
+  if (off > beforeDiscount) return `The discount (${formatINR(off)}) can't be more than the invoice total before discount (${formatINR(beforeDiscount)})`
+  return null
+}
 
 export const sumTotals = (list: MaintenanceTotals[]): MaintenanceTotals =>
-  list.reduce((a, t) => ({ base: round2(a.base + t.base), cgst: round2(a.cgst + t.cgst), sgst: round2(a.sgst + t.sgst), igst: round2(a.igst + t.igst), tax: round2(a.tax + t.tax), total: round2(a.total + t.total) }), {
-    base: 0,
-    cgst: 0,
-    sgst: 0,
-    igst: 0,
-    tax: 0,
-    total: 0,
-  })
+  list.reduce(
+    (a, t) => ({
+      base: round2(a.base + t.base),
+      cgst: round2(a.cgst + t.cgst),
+      sgst: round2(a.sgst + t.sgst),
+      igst: round2(a.igst + t.igst),
+      tax: round2(a.tax + t.tax),
+      beforeDiscount: round2(a.beforeDiscount + t.beforeDiscount),
+      discount: round2(a.discount + t.discount),
+      total: round2(a.total + t.total),
+    }),
+    { base: 0, cgst: 0, sgst: 0, igst: 0, tax: 0, beforeDiscount: 0, discount: 0, total: 0 }
+  )
 
 /** Supplier + invoice number, spaces and case ignored — the duplicate warning's key (never blocks a save). */
 export const invoiceKey = (supplierId: string, invoiceNo: string) => `${supplierId}|${masterKey(invoiceNo)}`
@@ -116,12 +163,12 @@ export const formatBytes = (n: number) => (n >= 1024 * 1024 ? `${(n / 1024 / 102
 
 /**
  * What an edit changes that needs a reason (owner, 2 Dec 2026): date, vehicle, company / Office, supplier, invoice
- * number, Service KM, tax type or rate, or any item line (item, price, lines added or removed). Remarks and
+ * number, Service KM, tax type or rate, the discount (5 Dec 2026), or any item line (item, price, lines added or removed). Remarks and
  * attachments alone don't.
  */
 export function financialChanges(
   before: MaintenanceInvoice,
-  after: Pick<MaintenanceInvoice, "date" | "vehicleId" | "office" | "supplierId" | "invoiceNo" | "serviceKm" | "taxType" | "taxRate"> & { items: { itemId: string; price: number }[] }
+  after: Pick<MaintenanceInvoice, "date" | "vehicleId" | "office" | "supplierId" | "invoiceNo" | "serviceKm" | "taxType" | "taxRate" | "discountType" | "discountValue"> & { items: { itemId: string; price: number }[] }
 ): string[] {
   const out: string[] = []
   if (before.date !== after.date) out.push("invoice date")
@@ -132,6 +179,7 @@ export function financialChanges(
   if (before.serviceKm !== after.serviceKm) out.push("Service KM")
   if (before.taxType !== after.taxType) out.push("tax type")
   if (before.taxRate !== after.taxRate) out.push("tax rate")
+  if ((before.discountType ?? null) !== (after.discountType ?? null) || (before.discountValue ?? 0) !== (after.discountValue ?? 0)) out.push("discount")
   const lines = (x: { itemId: string; price: number }[]) => JSON.stringify(x.map((i) => [i.itemId, i.price]))
   if (lines(before.items) !== lines(after.items)) out.push("items")
   return out
@@ -203,7 +251,7 @@ export function spendBy(views: MaintenanceView[], group: (v: MaintenanceView) =>
   const by = new Map<string, SpendRow>()
   for (const v of views) {
     const [key, label] = group(v)
-    const r = by.get(key) ?? { key, label, invoices: 0, base: 0, cgst: 0, sgst: 0, igst: 0, tax: 0, total: 0 }
+    const r = by.get(key) ?? { key, label, invoices: 0, base: 0, cgst: 0, sgst: 0, igst: 0, tax: 0, beforeDiscount: 0, discount: 0, total: 0 }
     const s = sumTotals([r, v.totals])
     by.set(key, { ...r, ...s, invoices: r.invoices + 1 })
   }

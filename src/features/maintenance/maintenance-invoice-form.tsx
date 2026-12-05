@@ -17,6 +17,8 @@ import { deletionReasonError } from "@/domain/audit"
 import { monthLabel } from "@/domain/diesel"
 import {
   attachmentProblem,
+  DISCOUNT_TYPE_LABEL,
+  discountProblem,
   financialChanges,
   formatBytes,
   lineProblem,
@@ -27,6 +29,7 @@ import {
   sameInvoice,
   serviceKmProblem,
   taxRateProblem,
+  type MaintenanceDiscountType,
   type MaintenanceTaxType,
   type MaintenanceView,
 } from "@/domain/maintenance"
@@ -83,6 +86,9 @@ function Form({ invoice, onClose }: { invoice?: MaintenanceView; onClose: () => 
     taxRate: invoice ? String(invoice.taxRate) : "", // starts blank: entered by hand (owner, 2 Dec 2026)
     remarks: invoice?.remarks ?? "",
     office: invoice?.office ?? false, // chosen explicitly, never a default
+    // Discount (owner, 5 Dec 2026): taken off after GST; blank / 0 = none.
+    discountType: (invoice?.discountType ?? "PERCENT") as MaintenanceDiscountType,
+    discountValue: invoice?.discountType ? String(invoice.discountValue ?? 0) : "",
   }))
   const [lines, setLines] = useState<LineDraft[]>(() => (invoice ? invoice.items.map((i) => ({ key: `l${++seq}`, id: i.id, itemId: i.itemId, price: String(i.price) })) : [blankLine()]))
   const [files, setFiles] = useState<PendingFile[]>([])
@@ -118,7 +124,9 @@ function Form({ invoice, onClose }: { invoice?: MaintenanceView; onClose: () => 
 
   const prices = lines.map((l) => money(l.price))
   const rate = money(f.taxRate)
-  const totals = maintenanceTotals(prices.map((p) => (Number.isNaN(p) ? 0 : p)), Number.isNaN(rate) || rate > 100 ? 0 : rate, f.taxType)
+  const discountNum = money(f.discountValue)
+  const discount = f.discountValue.trim() === "" || Number.isNaN(discountNum) || discountNum === 0 ? null : { type: f.discountType, value: discountNum }
+  const totals = maintenanceTotals(prices.map((p) => (Number.isNaN(p) ? 0 : p)), Number.isNaN(rate) || rate > 100 ? 0 : rate, f.taxType, discount ?? undefined)
   const half = Number.isNaN(rate) ? null : rate / 2
 
   const duplicates = useMemo(
@@ -134,6 +142,7 @@ function Form({ invoice, onClose }: { invoice?: MaintenanceView; onClose: () => 
     serviceKm: serviceKmProblem(f.serviceKm),
     taxRate: taxRateProblem(f.taxRate),
     lines: lines.length === 0 ? "Add at least one maintenance item" : null,
+    discount: discountProblem(f.discountType, f.discountValue, totals.base, totals.beforeDiscount),
   }
   const lineError = (l: LineDraft) => lineProblem(l)
   const changed = invoice
@@ -146,6 +155,8 @@ function Form({ invoice, onClose }: { invoice?: MaintenanceView; onClose: () => 
         serviceKm: Number(f.serviceKm),
         taxType: f.taxType,
         taxRate: rate,
+        discountType: discount?.type ?? null,
+        discountValue: discount?.value ?? 0,
         items: lines.map((l, n) => ({ itemId: l.itemId, price: prices[n] })),
       })
     : []
@@ -210,6 +221,8 @@ function Form({ invoice, onClose }: { invoice?: MaintenanceView; onClose: () => 
           taxType: f.taxType,
           taxRate: rate,
           items: lines.map((l, n) => ({ id: l.id, itemId: l.itemId, price: prices[n] })),
+          discountType: discount?.type ?? null,
+          discountValue: discount?.value ?? 0,
           remarks: f.remarks.trim(),
         },
       })
@@ -457,6 +470,60 @@ function Form({ invoice, onClose }: { invoice?: MaintenanceView; onClose: () => 
                 </Card>
 
                 <Card>
+                  <CardHeader>
+                    <CardTitle className="text-sm">Discount</CardTitle>
+                  </CardHeader>
+                  <CardContent className="grid gap-4 sm:grid-cols-2">
+                    <Field label="Discount Type">
+                      <div className="grid grid-cols-2 gap-1 rounded-md border p-1" role="radiogroup" aria-label="Discount type">
+                        {(["PERCENT", "AMOUNT"] as const).map((t) => (
+                          <button
+                            key={t}
+                            type="button"
+                            role="radio"
+                            aria-checked={f.discountType === t}
+                            onClick={() => set("discountType")(t)}
+                            className={cn("rounded px-2 py-1.5 text-sm", f.discountType === t ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:bg-muted")}
+                          >
+                            {DISCOUNT_TYPE_LABEL[t]}
+                          </button>
+                        ))}
+                      </div>
+                    </Field>
+                    <Field
+                      label={f.discountType === "PERCENT" ? "Discount (%)" : "Discount (₹)"}
+                      error={errors.discount ?? undefined}
+                      hint={f.discountType === "PERCENT" ? "% of the item total — taken off after GST. Leave blank for none." : "₹ taken off the total after GST. Leave blank for none."}
+                    >
+                      <Input
+                        type="number"
+                        inputMode="decimal"
+                        min={0}
+                        max={f.discountType === "PERCENT" ? 100 : undefined}
+                        step="0.01"
+                        value={f.discountValue}
+                        onChange={(e) => set("discountValue")(e.target.value)}
+                        placeholder="0"
+                        className="num"
+                        aria-label={f.discountType === "PERCENT" ? "Discount percentage" : "Discount amount"}
+                        aria-invalid={!!errors.discount}
+                      />
+                    </Field>
+                    <div className="flex flex-wrap items-center gap-x-5 gap-y-1 rounded-md bg-muted/40 px-3 py-2 text-sm sm:col-span-2">
+                      <span>
+                        Total before discount <span className="num font-medium">{formatINR(totals.beforeDiscount)}</span>
+                      </span>
+                      <span>
+                        Discount <span className="num font-medium">− {formatINR(errors.discount ? 0 : totals.discount)}</span>
+                      </span>
+                      <span className="ml-auto">
+                        Invoice total <span className="num font-semibold">{formatINR(errors.discount ? totals.beforeDiscount : totals.total)}</span>
+                      </span>
+                    </div>
+                  </CardContent>
+                </Card>
+
+                <Card>
                   <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 space-y-0">
                     <CardTitle className="text-sm">
                       Bill attachments · {attachmentCount}/{MAX_ATTACHMENTS}
@@ -543,6 +610,12 @@ function Form({ invoice, onClose }: { invoice?: MaintenanceView; onClose: () => 
                         <SummaryRow label={`CGST${half === null ? "" : ` ${formatNumber(half, 2)}%`}`} value={totals.cgst} />
                       </>
                     )}
+                    {totals.discount > 0 && !errors.discount && (
+                      <>
+                        <SummaryRow label="Total before discount" value={totals.beforeDiscount} />
+                        <SummaryRow label={`Discount${f.discountType === "PERCENT" ? ` ${formatNumber(discountNum, 2)}%` : ""}`} value={-totals.discount} />
+                      </>
+                    )}
                     <div className="flex items-baseline justify-between border-t pt-2">
                       <span className="font-semibold">Total</span>
                       <span className="num text-xl font-semibold">{formatINR(totals.total)}</span>
@@ -559,7 +632,12 @@ function Form({ invoice, onClose }: { invoice?: MaintenanceView; onClose: () => 
           <DialogFooter className="mx-0 mb-0 shrink-0 flex-row items-center gap-2 rounded-b-none px-4 py-3 sm:rounded-b-xl sm:px-6 max-sm:pb-[max(0.75rem,env(safe-area-inset-bottom))]">
             <div className="mr-auto min-w-0">
               <div className="text-xs text-muted-foreground">
-                Total<span className="hidden sm:inline"> · base {formatINR(totals.base)} + tax {formatINR(totals.tax)}</span>
+                Total
+                <span className="hidden sm:inline">
+                  {" "}
+                  · base {formatINR(totals.base)} + tax {formatINR(totals.tax)}
+                  {totals.discount > 0 && !errors.discount ? ` − discount ${formatINR(totals.discount)}` : ""}
+                </span>
               </div>
               <div className="num text-lg leading-tight font-semibold">{formatINR(totals.total)}</div>
             </div>
