@@ -22,7 +22,7 @@ import { adBlueTotals, isDirectAdBlue, NO_VENDOR_LABEL, adBlueShortfallMessage, 
 import { availabilityMessage, fillAmount, fitsTanker, isStockPool, isTankerFill, normReg, shortfallMessage, tankerAvailability, tankerOf, valueTankers, type TankerRecords } from "@/domain/tanker"
 import { STATION_PAYMENT_CATEGORY, isStationPayment, stationMonthsOf, tdsDate, tdsPaymentProblem, tdsSplit, tdsTakenOn, type StationMonthRow } from "@/domain/station-ledger"
 import { currentActor, currentRole, customerScope } from "@/lib/identity"
-import { can, canAddBrokers, canChangeAdBluePurchases, canExportBusinessCsv, canLockExpenseMonths, canManageAdBluePayments, canSetMonthLock, expenseSectionAllowed, hasHiddenExpenseSections, hasOwnerAuthority, isAdBlueProfile, type Resource } from "@/lib/permissions"
+import { can, canAddBrokers, canChangeAdBluePurchases, canExportBusinessCsv, canLockExpenseMonths, canManageAdBluePayments, canManageMaintenanceLists, canSetMonthLock, expenseSectionAllowed, hasHiddenExpenseSections, hasOwnerAuthority, isAdBlueProfile, type Resource } from "@/lib/permissions"
 import { actorLabel, buildEvent, deletionReasonError, editedIds, matchesAudit, newestFirst, recordHistory, restorations, sinceLastReset, statusAction, unreviewedDeletions, type AuditFilter, type AuditInput } from "@/domain/audit"
 import { addMonths, format, parseISO } from "date-fns"
 import { cleanName, CREDIT, financialChanges, itemProblem, lineAmounts, masterKey, OFFICE_LABEL, paidByInvoice, paymentProblem, referenceNoun, settledOf, tdsProblem, TYRE_MASTER_LABEL, TYRE_PAYMENT_MODES, tyreTdsSplit, tyreTotals, unallocated, utrKey } from "@/domain/tyre"
@@ -992,9 +992,16 @@ function checkMaintenanceMaster(kind: MaintenanceMasterKind, name: string, id?: 
   return clean
 }
 
+/** The supplier / item lists: never the AdBlue profiles (owner, 6 Dec 2026) — they pick existing entries only. */
+function assertMaintenanceLists() {
+  if (!canManageMaintenanceLists(currentRole())) throw new PermissionError("Your role can't change the Maintenance supplier / item lists — pick an existing entry.")
+}
+
+
 async function setMaintenanceMasterStatus(id: string, status: MaintenanceMaster["status"]) {
   return tx(async () => {
     assertCan("maintenance", "edit")
+    assertMaintenanceLists()
     const before = await maintenanceMasters.get(id)
     if (!before) throw new NotFoundError("Maintenance list entry", id)
     if (before.status === status) return before
@@ -3792,13 +3799,13 @@ export const api = {
     },
     /**
      * Imports the preview's loans (ACTIVE, NEEDS_DETAILS, COMPLETED rows; never one imported before) once the counts'
-     * date is chosen and the derived balances are confirmed; then processes what is already due. One CREATED event per loan.
+     * date is chosen — each loan's initial balance = its column O, as stored; then processes what is already due. One
+     * CREATED event per loan.
      */
-    importApply: (bytes: Uint8Array, file: string, countsAsOf: string, confirmBalances: boolean) =>
+    importApply: (bytes: Uint8Array, file: string, countsAsOf: string) =>
       emiWrite(async () => {
         assertEmi("create")
         if (!isISODate(countsAsOf)) throw new Error("Choose the date the PENDING EMI counts were as of. Nothing was imported.")
-        if (confirmBalances !== true) throw new Error("Confirm the initial balances (PENDING EMI × AMOUNT) first. Nothing was imported.")
         const plan = await emiImportPlan(bytes, file, countsAsOf)
         const rows = plan.rows.filter((r) => IMPORTED_OUTCOMES.includes(r.outcome) && r.source && r.terms)
         if (!rows.length) throw new Error("No new loan to import — every loan row was imported before, skipped or invalid. Nothing was imported.")
@@ -3903,6 +3910,7 @@ export const api = {
     create: (input: { kind: MaintenanceMasterKind; name: string }) =>
       tx(async () => {
         assertCan("maintenance", "create")
+        assertMaintenanceLists()
         const name = checkMaintenanceMaster(input.kind, input.name)
         const after = await maintenanceMasters.create({ kind: input.kind, name, status: "ACTIVE" })
         audit({ action: "CREATED", ...meta.maintenanceMaster(after), after })
@@ -3911,6 +3919,7 @@ export const api = {
     update: (id: string, input: { name: string }) =>
       tx(async () => {
         assertCan("maintenance", "edit")
+        assertMaintenanceLists()
         const before = await maintenanceMasters.get(id)
         if (!before) throw new NotFoundError("Maintenance list entry", id)
         const after = await maintenanceMasters.update(id, { name: checkMaintenanceMaster(before.kind, input.name, id) })

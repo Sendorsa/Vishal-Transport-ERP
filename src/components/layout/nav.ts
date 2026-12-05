@@ -107,8 +107,11 @@ export const showInNav = (role: Role, item: NavItem) =>
  */
 const OWNER_EXTRA_NAV = ["/payments", "/settings"]
 
-/** Tata Adblue and Adblue (owner, 11 Nov 2026): AdBlue, then Diesel — nothing else, in the sidebar or on the phone. */
-const PROFILE_NAV = ["/adblue", "/diesel"]
+/**
+ * Tata Adblue and Adblue (owner, 11 Nov 2026): AdBlue, then Diesel — and Vehicle Service → Maintenance (owner, 6 Dec
+ * 2026: view, add and edit bills; under More on phones) — nothing else, in the sidebar or on the phone.
+ */
+const PROFILE_NAV = ["/adblue", "/diesel", "/maintenance"] // Maintenance: Adblue only (the `maintenance` permission)
 
 export function isActive(pathname: string, href: string) {
   return href === "/" ? pathname === "/" : pathname === href || pathname.startsWith(`${href}/`)

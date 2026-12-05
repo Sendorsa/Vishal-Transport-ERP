@@ -631,8 +631,8 @@ export interface MileageAlert extends BaseEntity {
 /* ----------------------------------------------------------------------------- Finance → EMI (owner, 5 Dec 2026) */
 
 /**
- * One row of the "Pvt ltd loan" sheet exactly as imported — columns A–N only, never changed afterwards (traceability).
- * `cells` keeps every A–N cell as Excel stored it (value text and formula), keyed by column letter.
+ * One row of the "Pvt ltd loan" sheet exactly as imported — columns A–O only, never changed afterwards (traceability).
+ * `cells` keeps every A–O cell as Excel stored it (value text and formula), keyed by column letter.
  */
 export interface EmiSourceRow {
   file: string
@@ -653,6 +653,8 @@ export interface EmiSourceRow {
   amount: number | null
   /** Column M: company / reference. */
   company: string
+  /** Column O: the remaining loan balance as stored (owner, 5 Dec 2026: the authoritative initial balance); null = blank / not a number. */
+  remainingBalance?: number | null
   cells: Record<string, { value: string | null; formula: string | null }>
 }
 
@@ -667,8 +669,8 @@ export interface EmiLoan extends BaseEntity {
   countsAsOf: string
   /** Outstanding at `countsAsOf`; null = not known (Needs details). */
   initialBalance: number | null
-  /** DERIVED = PENDING EMI × AMOUNT, confirmed at import; ENTERED = set by a correction. */
-  balanceBasis: "DERIVED" | "ENTERED"
+  /** SHEET = column O, as imported; ENTERED = set by a correction; DERIVED = PENDING EMI × AMOUNT (an import before 5 Dec 2026's column-O rule). */
+  balanceBasis: "SHEET" | "ENTERED" | "DERIVED"
   /** The scheduled bank debit each month; null = not known. */
   monthlyDebit: number | null
   /** EMIs still to be paid at `countsAsOf`. */

@@ -6,7 +6,6 @@ import { AlertTriangle, CheckCircle2, FileSpreadsheet, Loader2, Upload } from "l
 import { toast } from "sonner"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
-import { Checkbox } from "@/components/ui/checkbox"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { Field } from "@/components/shared/misc"
@@ -28,14 +27,13 @@ type View = "SAMPLE" | "ALL" | "FLAGGED" | "SKIPPED"
 
 /**
  * Import EMI loans (owner, 5 Dec 2026): the workbook's "Pvt ltd loan" sheet, columns A–N, previewed before anything is
- * saved — valid loans, skipped rows and why, missing fields, shared account numbers, END DATEs that disagree, a sample,
- * and the next due date of each loan once the counts' date is chosen. Importing needs that date and the confirmation of
- * the derived balances (PENDING EMI × AMOUNT).
+ * saved — valid loans, skipped rows and why, missing fields (a blank or invalid column O is flagged for review), shared
+ * account numbers, END DATEs that disagree, a sample, and the next due date of each loan once the counts' date is chosen.
+ * Each loan's initial balance = its column O (remaining loan balance), as stored. Importing needs the counts' date.
  */
 export function EmiImportDialog({ onClose }: { onClose: () => void }) {
   const [file, setFile] = useState<{ name: string; bytes: Uint8Array; token: number } | null>(null)
   const [asOf, setAsOf] = useState("")
-  const [confirmed, setConfirmed] = useState(false)
   const [view, setView] = useState<View>("SAMPLE")
   const doImport = useEmiImport()
   // The preview is a read (nothing saved): worked out again whenever the file or the counts' date changes.
@@ -60,10 +58,10 @@ export function EmiImportDialog({ onClose }: { onClose: () => void }) {
   }, [plan, view])
 
   const dueNow = plan?.rows.reduce((t, r) => t + (r.outcome === "ACTIVE" ? r.dueNow : 0), 0) ?? 0
-  const canImport = !!plan && !!asOf && confirmed && plan.counts.toImport > 0 && !doImport.isPending
+  const canImport = !!plan && !!asOf && plan.counts.toImport > 0 && !doImport.isPending
   const submit = async () => {
     if (!file || !plan) return
-    const r = await doImport.mutateAsync({ bytes: file.bytes, file: file.name, countsAsOf: asOf, confirmBalances: confirmed })
+    const r = await doImport.mutateAsync({ bytes: file.bytes, file: file.name, countsAsOf: asOf })
     toast.success(`${r.imported} loan${r.imported === 1 ? "" : "s"} imported${r.processed ? ` · ${r.processed} due EMI${r.processed === 1 ? "" : "s"} deducted` : ""}`)
     onClose()
   }
@@ -124,6 +122,15 @@ export function EmiImportDialog({ onClose }: { onClose: () => void }) {
                   </>
                 )}
               </p>
+              <p className="mt-1">
+                Initial balances = column O (remaining loan balance), as stored: Σ <span className="num font-medium">{formatINR(plan.totals.balances)}</span>
+                {plan.totals.sheetBalanceTotal !== null && (
+                  <>
+                    {" "}· sheet total of column O <span className="num font-medium">{formatINR(plan.totals.sheetBalanceTotal)}</span>{" "}
+                    {plan.totals.sheetBalanceTotal === plan.totals.balances ? <span className="text-emerald-700">✓ equal</span> : <span className="text-red-600">≠ different — check the flagged rows</span>}
+                  </>
+                )}
+              </p>
               {plan.sharedAccounts.length > 0 && (
                 <p className="mt-1">
                   <AlertTriangle className="mr-1 inline size-3.5 text-amber-600" />
@@ -158,13 +165,7 @@ export function EmiImportDialog({ onClose }: { onClose: () => void }) {
             </div>
             <PreviewTable rows={rows} />
 
-            <label className="flex items-start gap-2 rounded-lg border bg-muted/30 p-3 text-sm">
-              <Checkbox checked={confirmed} onCheckedChange={(c) => setConfirmed(c === true)} className="mt-0.5" aria-label="Confirm the initial balances" />
-              <span>
-                I confirm each loan&apos;s initial outstanding balance = <b>PENDING EMI × AMOUNT</b> (Σ {formatINR(plan.totals.derivedBalances)}). The sheet has no balance
-                column; any loan can be corrected later (with a reason, kept in its history).
-              </span>
-            </label>
+
           </div>
         )}
 
@@ -195,10 +196,10 @@ function PreviewTable({ rows }: { rows: EmiImportRow[] }) {
   if (!rows.length) return <p className="text-sm text-muted-foreground">No rows here.</p>
   return (
     <div className="max-h-80 overflow-auto rounded-lg border">
-      <table className="w-full min-w-[900px] text-xs">
+      <table className="w-full min-w-[980px] text-xs">
         <thead className="sticky top-0 bg-muted text-left">
           <tr>
-            {["Row", "SL", "Loan account", "Vehicle / description", "Company", "Start", "Pending EMI", "Monthly debit", "Initial balance", "Next due", "Outcome", "Notes"].map((h) => (
+            {["Row", "SL", "Loan account", "Vehicle / description", "Company", "Start", "Pending EMI (K)", "Monthly debit (L)", "Financed (F)", "Balance (O)", "Next due", "Outcome", "Notes"].map((h) => (
               <th key={h} className="px-2 py-1.5 font-medium">
                 {h}
               </th>
@@ -216,7 +217,8 @@ function PreviewTable({ rows }: { rows: EmiImportRow[] }) {
               <td className="num px-2 py-1">{r.source?.startDate ? formatDate(r.source.startDate) : "—"}</td>
               <td className="num px-2 py-1 text-right">{r.source?.pendingEmi ?? "—"}</td>
               <td className="num px-2 py-1 text-right">{r.source?.amount != null ? formatINR(r.source.amount) : "—"}</td>
-              <td className="num px-2 py-1 text-right">{r.terms?.initialBalance != null ? formatINR(r.terms.initialBalance) : "—"}</td>
+              <td className="num px-2 py-1 text-right">{r.source?.financedAmount != null ? formatINR(r.source.financedAmount) : "—"}</td>
+              <td className="num px-2 py-1 text-right font-medium">{r.terms?.initialBalance != null ? formatINR(r.terms.initialBalance) : <span className="text-red-700">—</span>}</td>
               <td className="num px-2 py-1">
                 {r.terms?.firstDueDate ? formatDate(r.terms.firstDueDate) : "—"}
                 {r.dueNow > 0 && <div className="text-amber-700">{formatNumber(r.dueNow)} due now</div>}

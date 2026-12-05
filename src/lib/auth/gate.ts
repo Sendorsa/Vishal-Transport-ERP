@@ -58,6 +58,8 @@ export const unreleasedPageAllowed = (role: Role | null | undefined, pathname: s
 
 export function profilePageAllowed(role: Role, pathname: string) {
   if (pathname === "/adblue" || pathname === "/diesel") return true
+  // Vehicle Service → Maintenance (owner, 6 Dec 2026): Adblue only — never Tata Adblue (owner, 7 Dec 2026).
+  if (pathname === "/maintenance" || pathname.startsWith("/maintenance/")) return role === "ADBLUE" && !pathname.split("/").includes("..")
   const parts = pathname.split("/").filter(Boolean)
   if (parts[0] !== "diesel" || parts.length > 4) return false
   if (parts[1] === "ledger") return false

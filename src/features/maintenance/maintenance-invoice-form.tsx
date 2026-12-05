@@ -35,6 +35,8 @@ import {
 } from "@/domain/maintenance"
 import { isSharedBackend } from "@/lib/api/client"
 import { useAddMaintenanceFiles, useSaveMaintenanceInvoice, useSaveMaintenanceMaster } from "@/lib/api/hooks"
+import { useRole } from "@/lib/app-state"
+import { canManageMaintenanceLists } from "@/lib/permissions"
 import { formatDate, formatINR, formatNumber, todayISO } from "@/lib/format"
 import { cn } from "@/lib/utils"
 import { useMaintenanceData } from "./maintenance-data"
@@ -75,6 +77,9 @@ function Form({ invoice, onClose }: { invoice?: MaintenanceView; onClose: () => 
   const saveMaster = useSaveMaintenanceMaster()
   const addFiles = useAddMaintenanceFiles()
   const today = todayISO()
+  const [role] = useRole()
+  // The AdBlue profiles pick existing suppliers / items only (owner, 6 Dec 2026): no "Add new" here (the API refuses it too).
+  const lists = canManageMaintenanceLists(role)
 
   const [f, setF] = useState(() => ({
     invoiceNo: invoice?.invoiceNo ?? "",
@@ -321,10 +326,10 @@ function Form({ invoice, onClose }: { invoice?: MaintenanceView; onClose: () => 
                         value={f.supplierId}
                         options={supplierOptions}
                         onChange={set("supplierId")}
-                        onCreate={addSupplier}
+                        onCreate={lists ? addSupplier : undefined}
                         addLabel="Add New Supplier"
                         createLabel={(q) => `Add new supplier "${q}"`}
-                        placeholder="Search or add a supplier / workshop…"
+                        placeholder={lists ? "Search or add a supplier / workshop…" : "Search a supplier / workshop…"}
                         invalid={!!show(errors.supplier)}
                       />
                     </Field>
@@ -377,10 +382,10 @@ function Form({ invoice, onClose }: { invoice?: MaintenanceView; onClose: () => 
                                 value={l.itemId}
                                 options={itemOptions}
                                 onChange={(v) => setLine(l.key, { itemId: v })}
-                                onCreate={addItem(l.key)}
+                                onCreate={lists ? addItem(l.key) : undefined}
                                 addLabel="Add New Item"
                                 createLabel={(q) => `Add new item "${q}"`}
-                                placeholder="Search or add a maintenance item…"
+                                placeholder={lists ? "Search or add a maintenance item…" : "Search a maintenance item…"}
                                 invalid={!!err && !l.itemId}
                               />
                               {renamed && <p className="mt-1 text-xs text-muted-foreground">On this invoice as “{renamed}” (renamed in the list since)</p>}

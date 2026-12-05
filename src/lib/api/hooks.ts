@@ -252,7 +252,7 @@ const EMI_COLLECTIONS = ["emi_loans", "emi_deductions", "emi_adjustments", "emi_
 /** Import the previewed loans (then whatever is already due is processed). */
 export function useEmiImport() {
   const invalidate = useInvalidate()
-  return useMutation({ mutationFn: (x: { bytes: Uint8Array; file: string; countsAsOf: string; confirmBalances: boolean }) => api.emiLoans.importApply(x.bytes, x.file, x.countsAsOf, x.confirmBalances), onSuccess: () => invalidate(...EMI_COLLECTIONS), onError })
+  return useMutation({ mutationFn: (x: { bytes: Uint8Array; file: string; countsAsOf: string }) => api.emiLoans.importApply(x.bytes, x.file, x.countsAsOf), onSuccess: () => invalidate(...EMI_COLLECTIONS), onError })
 }
 export function useEmiCorrect() {
   const invalidate = useInvalidate()

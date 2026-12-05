@@ -7,7 +7,7 @@
  *   7  the final partial ₹1,000                8  completion                                9  several loans due the same day
  *   10 overdue months each processed           11 reopening: no duplicate                  12 refresh: no duplicate
  *   13 two tabs (concurrent runs; a stale tab) 14 notifications created and persisted      15 read / unread, never deleted
- *   16 Dev only — the Owner too is refused (API, nav, page gate, Audit Log, server method list)                          17 invalid / missing balances
+ *   16 Dev only — the Owner too is refused (API, nav, page gate, Audit Log, server method list)                          17 invalid / missing balances (column O blank / not a number / negative → flagged, never substituted)
  *   18 corrections and adjustments, with their audit history; processed deductions never change
  */
 import assert from "node:assert/strict"
@@ -61,20 +61,20 @@ async function main() {
   assert.deepEqual(plan0.sheets, ["Pvt ltd loan", "VTT Loan"], "the workbook has both sheets…")
   assert.equal(plan0.sheet, "Pvt ltd loan", "…only Pvt ltd loan is read")
   assert.ok(plan0.rows.every((r) => !r.source || r.source.sheet === "Pvt ltd loan"))
-  const vtt = await readSheet(bytes, "VTT Loan", "N")
+  const vtt = await readSheet(bytes, "VTT Loan", "O")
   const vttAccounts = new Set([...vtt.rows.values()].map((r) => r.get("D")?.raw).filter(Boolean))
   assert.ok(vttAccounts.size > 0 && !plan0.rows.some((r) => r.source && vttAccounts.has(r.source.cells.D?.value ?? "")) , "no VTT Loan row is in the preview")
   const wide = await readSheet(bytes, "Pvt ltd loan", "AC")
-  const beyond = [...wide.rows.values()].flatMap((r) => [...r.keys()]).filter((c) => c.length > 1 || c > "N")
-  assert.ok(beyond.length > 0, "the sheet does have cells past column N…")
-  assert.ok(plan0.rows.every((r) => !r.source || Object.keys(r.source.cells).every((c) => c.length === 1 && c <= "N")), "…none is read or kept (columns A–N only)")
+  const beyond = [...wide.rows.values()].flatMap((r) => [...r.keys()]).filter((c) => c.length > 1 || c > "O")
+  assert.ok(beyond.length > 0, "the sheet does have cells past column O…")
+  assert.ok(plan0.rows.every((r) => !r.source || Object.keys(r.source.cells).every((c) => c.length === 1 && c <= "O")), "…none is read or kept (columns A–O only)")
   assert.deepEqual([plan0.counts.ACTIVE, plan0.counts.NEEDS_DETAILS, plan0.counts.COMPLETED, plan0.counts.INVALID, plan0.counts.toImport], [171, 2, 1, 0, 174], "174 loans: 171 active, SL 79 and 109 need details (no START DATE), SL 108 completed (0 × ₹0)")
   assert.deepEqual(plan0.rows.filter((r) => r.outcome === "NEEDS_DETAILS").map((r) => r.serialNo), [79, 109])
   assert.deepEqual(plan0.rows.filter((r) => r.outcome === "COMPLETED").map((r) => r.serialNo), [108])
   const totals = plan0.rows.filter((r) => r.outcome === "SKIPPED" && r.reasons[0].startsWith("TOTAL row"))
   assert.deepEqual(totals.map((r) => r.row), [43, 77, 92, 120, 150, 163, 169, 193], "the 8 TOTAL rows are skipped, each with its formula")
   assert.match(totals[0].reasons[0], /=SUM\(L5:L42\) = 3317200/)
-  assert.deepEqual(plan0.rows.filter((r) => r.outcome === "SKIPPED").map((r) => r.row), [1, 2, 4, 43, 77, 92, 120, 150, 163, 169, 193, 314, 343], "also skipped: blank text (rows 1, 314, 343), the title (2), the headers (4)")
+  assert.deepEqual(plan0.rows.filter((r) => r.outcome === "SKIPPED").map((r) => r.row), [1, 2, 4, 43, 77, 78, 92, 120, 150, 163, 169, 193, 199, 314, 343], "also skipped: blank text (rows 1, 314, 343), the title (2), the headers (4), column-O-only rows 78 (=L78*K78) and 199 (=161*3500000)")
   assert.deepEqual([plan0.totals.monthlyDebits, plan0.totals.grandTotal], [13592943, 13592943], "Σ AMOUNT of the 174 loans = the sheet's GRAND TOTAL")
   assert.deepEqual(
     plan0.sharedAccounts.map((s) => [s.account, s.rows.length]),
@@ -92,14 +92,29 @@ async function main() {
   assert.deepEqual([firstDue(5), firstDue(45), firstDue(79), firstDue(94), firstDue(171)], ["2027-01-01", "2027-01-05", "2027-01-07", "2026-12-10", "2026-12-25"], "first EMI = the first debit day after 7 Dec 2026")
   assert.equal(plan.rows.filter((r) => r.warnings.some((w) => w.startsWith("END DATE"))).length, 26, "26 END DATEs disagree with the counts — flagged, not changed")
   assert.equal(plan.rows.reduce((t, r) => t + r.dueNow, 0), 0, "nothing is due on 5 Dec 2026 with counts as of 7 Dec")
-  assert.equal(plan.totals.derivedBalances, round2(plan.rows.filter((r) => r.terms).reduce((t, r) => t + r.source!.pendingEmi! * r.source!.amount!, 0)), "initial balances = PENDING EMI × AMOUNT")
+  // Column O is the initial balance, as stored — for every loan; F (financed) stays separate; K and L as their own fields.
+  const loans0 = plan.rows.filter((r) => r.terms)
+  for (const r of loans0) {
+    assert.equal(r.terms!.initialBalance, Number(r.source!.cells.O.value), `row ${r.row}: initial balance = column O (${r.source!.cells.O.value})`)
+    assert.equal(r.source!.remainingBalance, r.terms!.initialBalance, `row ${r.row}: column O kept on the source row`)
+    assert.deepEqual([r.terms!.emiCount, r.terms!.monthlyDebit], [r.source!.pendingEmi, r.source!.amount], `row ${r.row}: K = the EMI count, L = the monthly debit`)
+  }
+  // (In this workbook O is the formula =L×K — written out on the first cell of each run, shared by the rest: its stored value is used, never recalculated.)
+  assert.ok(loans0.filter((r) => r.source!.cells.O.formula).every((r) => /^=L\d+\*K\d+$/.test(r.source!.cells.O.formula!)) && loans0.some((r) => r.source!.cells.O.formula), "column O's formulas are =L×K")
+  assert.deepEqual([plan.totals.balances, plan.totals.sheetBalanceTotal], [318750290, 318750290], "Σ column O of the 174 loans = the sheet's own =Sum(O2:O192) total (O193)")
+  const r32 = plan.rows.find((r) => r.row === 32)!
+  assert.deepEqual([r32.source!.financedAmount, r32.terms!.initialBalance], [2746450, 2619516], "row 32: financed (F) ₹27,46,450 kept separate from the balance (O) ₹26,19,516")
+  const sample = [5, 16, 32, 42, 49, 87, 114, 118, 119, 162, 192].map((row) => {
+    const r = plan.rows.find((x) => x.row === row)!
+    return `row ${row} SL ${r.serialNo} ${r.source!.loanAccountNo}: O ${r.source!.cells.O.value} → initial ${r.terms!.initialBalance} (K ${r.source!.pendingEmi}, L ${r.source!.amount}, F ${r.source!.financedAmount ?? "—"}) ${r.outcome}`
+  })
+  console.log(`  column O samples:\n    ${sample.join("\n    ")}`)
 
-  await assert.rejects(api.emiLoans.importApply(bytes, "x.xlsx", "2026-12-07", false), /Confirm the initial balances/, "the derived balances must be confirmed")
-  await assert.rejects(api.emiLoans.importApply(bytes, "x.xlsx", "", true), /Choose the date/, "the counts' date must be chosen")
-  const imported = await api.emiLoans.importApply(bytes, "VISHAL TRANSPORT EMI DETAILS.xlsx", "2026-12-07", true)
+  await assert.rejects(api.emiLoans.importApply(bytes, "x.xlsx", ""), /Choose the date/, "the counts' date must be chosen")
+  const imported = await api.emiLoans.importApply(bytes, "VISHAL TRANSPORT EMI DETAILS.xlsx", "2026-12-07")
   assert.deepEqual(imported, { imported: 174, processed: 0 })
   assert.equal(all().loans.length, 174)
-  await assert.rejects(api.emiLoans.importApply(bytes, "VISHAL TRANSPORT EMI DETAILS.xlsx", "2026-12-07", true), /No new loan/, "importing the same file again adds nothing")
+  await assert.rejects(api.emiLoans.importApply(bytes, "VISHAL TRANSPORT EMI DETAILS.xlsx", "2026-12-07"), /No new loan/, "importing the same file again adds nothing")
   assert.equal((await api.emiLoans.importPlan(bytes, "x", "2026-12-07")).counts.ALREADY_IMPORTED, 174)
   const sl108 = all().loans.find((l) => l.source.serialNo === 108)!
   assert.equal(stateOf(sl108.id).status, "COMPLETED")
@@ -116,7 +131,7 @@ async function main() {
   assert.equal((await api.emiProcessing.run()).length, 0, "running again the same day: nothing")
   const realSummary = emi.emiSummary(emi.emiViews(all().loans, all().deductions, all().adjustments), todayISO())
   assert.deepEqual([realSummary.active, realSummary.completed, realSummary.attention, realSummary.deductions, realSummary.overdue.count], [171, 1, 2, 24, 0])
-  console.log(`  real workbook: ${plan.counts.toImport} loans (${plan.counts.ACTIVE} active, ${plan.counts.NEEDS_DETAILS} need details, ${plan.counts.COMPLETED} completed), ${plan.counts.SKIPPED} rows skipped, ${plan.sharedAccounts.length} shared account numbers; Σ initial balances ${plan.totals.derivedBalances}; 10 Dec 2026: ${dec10.length} EMIs deducted`)
+  console.log(`  real workbook: ${plan.counts.toImport} loans (${plan.counts.ACTIVE} active, ${plan.counts.NEEDS_DETAILS} need details, ${plan.counts.COMPLETED} completed), ${plan.counts.SKIPPED} rows skipped, ${plan.sharedAccounts.length} shared account numbers; Σ initial balances (column O) ${plan.totals.balances}; 10 Dec 2026: ${dec10.length} EMIs deducted`)
 
   /* ============================================================== 5 the monthly schedule */
   assert.equal(emi.dueIn("2027-02", 31), "2027-02-28")
@@ -132,47 +147,60 @@ async function main() {
   at("2026-11-20")
   const book = xlsx(zipStored, [
     [4, { B: "SL NO", D: "LOAN ACCOUT NUMBER", I: "START DATE", K: "PENDING EMI", L: "AMOUNT", M: "x" }],
-    [5, { B: 1, C: "01.12.2026", D: "800123222", E: 5115115115, H: "TEST BUS A", I: "01.08.2024", J: "01.02.2027", K: { f: "3", v: 3 }, L: { f: "4000", v: 4000 }, M: "tata" }],
-    [6, { B: 2, D: "SAME-DAY-B", H: "TEST BUS B", I: "01.09.2024", K: 10, L: 2500, M: "titan" }],
-    [7, { B: 3, D: "OVERDUE-C", H: "TEST BUS C", I: "05.06.2025", K: 12, L: 1000, M: "tata" }],
-    [8, { B: 4, D: "DAY31-D", H: "TEST CAR", I: "31.01.2025", K: 6, L: 500, M: "car" }],
-    [9, { C: "TOTAL", L: { f: "SUM(L5:L8)", v: 8000 } }],
-    [11, { B: 5, D: "NO-COUNT-E", H: "LOAN E", I: "01.01.2026", L: 700, M: "biz" }], // 17: no PENDING EMI → no balance
-    [12, { B: 6, D: "BAD-AMOUNT-F", H: "LOAN F", I: "01.01.2026", K: 4, L: "abc", M: "biz" }], // 17: AMOUNT not a number
-    [13, { B: 7, H: "NO ACCOUNT", I: "01.01.2026", K: 2, L: 100 }], // invalid: no account
-    [14, { B: 8, D: 1234567890123456789, H: "LONG NUMBER", I: "01.01.2026", K: 2, L: 100 }], // invalid: > 15 digits as a number
-    [15, { B: 9, D: "800123222", H: "TEST BUS A2", I: "01.08.2024", K: 1, L: 50, M: "tata", P: "past N", AC: 999 }], // shared account; P / AC ignored
+    // A: the ₹9,000 / ₹4,000 / 3 example — O (₹9,000) differs from K × L (₹12,000) and from F (₹3,00,000): O is used.
+    [5, { B: 1, C: "01.12.2026", D: "800123222", E: 5115115115, F: 300000, H: "TEST BUS A", I: "01.08.2024", J: "01.02.2027", K: { f: "3", v: 3 }, L: { f: "4000", v: 4000 }, M: "tata", O: 9000 }],
+    [6, { B: 2, D: "SAME-DAY-B", H: "TEST BUS B", I: "01.09.2024", K: 10, L: 2500, M: "titan", O: { f: "L6*K6", v: 25000 } }],
+    [7, { B: 3, D: "OVERDUE-C", H: "TEST BUS C", I: "05.06.2025", K: 12, L: 1000, M: "tata", O: 12000 }],
+    [8, { B: 4, D: "DAY31-D", H: "TEST CAR", I: "31.01.2025", K: 6, L: 500, M: "car", O: 3000 }],
+    [9, { C: "TOTAL", L: { f: "SUM(L5:L8)", v: 8000 }, O: { f: "SUM(O5:O8)", v: 49000 } }],
+    [11, { B: 5, D: "NO-COUNT-E", H: "LOAN E", I: "01.01.2026", L: 700, M: "biz" }], // 17: no PENDING EMI, no column O → no balance
+    [12, { B: 6, D: "BAD-AMOUNT-F", H: "LOAN F", I: "01.01.2026", K: 4, L: "abc", M: "biz", O: 400 }], // 17: AMOUNT not a number
+    [13, { B: 7, H: "NO ACCOUNT", I: "01.01.2026", K: 2, L: 100, O: 200 }], // invalid: no account
+    [14, { B: 8, D: 1234567890123456789, H: "LONG NUMBER", I: "01.01.2026", K: 2, L: 100, O: 200 }], // invalid: > 15 digits as a number
+    [15, { B: 9, D: "800123222", H: "TEST BUS A2", I: "01.08.2024", K: 1, L: 50, M: "tata", O: 50, P: "past O", AC: 999 }], // shared account; P / AC ignored
+    [16, { B: 10, D: "BAD-O-G", H: "LOAN G", I: "01.01.2026", K: 2, L: 100, M: "biz", O: "abc" }], // 6: column O not a number → flagged
+    [17, { B: 11, D: "NEG-O-H", H: "LOAN H", I: "01.01.2026", K: 2, L: 100, M: "biz", O: -5 }], // column O negative → flagged
   ])
   const sp = await api.emiLoans.importPlan(book, "synthetic.xlsx", "2026-11-30")
   assert.deepEqual(sp.sheets, ["Pvt ltd loan", "VTT Loan"])
-  assert.deepEqual(Object.fromEntries(sp.rows.map((r) => [r.row, r.outcome])), { 4: "SKIPPED", 5: "ACTIVE", 6: "ACTIVE", 7: "ACTIVE", 8: "ACTIVE", 9: "SKIPPED", 11: "NEEDS_DETAILS", 12: "NEEDS_DETAILS", 13: "INVALID", 14: "INVALID", 15: "ACTIVE" })
-  assert.deepEqual(sp.rows.find((r) => r.row === 11)!.reasons, ["No PENDING EMI"], "17: no PENDING EMI → no balance: needs details")
+  assert.deepEqual(Object.fromEntries(sp.rows.map((r) => [r.row, r.outcome])), { 4: "SKIPPED", 5: "ACTIVE", 6: "ACTIVE", 7: "ACTIVE", 8: "ACTIVE", 9: "SKIPPED", 11: "NEEDS_DETAILS", 12: "NEEDS_DETAILS", 13: "INVALID", 14: "INVALID", 15: "ACTIVE", 16: "NEEDS_DETAILS", 17: "NEEDS_DETAILS" })
+  assert.deepEqual(sp.rows.find((r) => r.row === 11)!.reasons, ["No PENDING EMI", "Column O (remaining loan balance) is blank — flagged for review"], "6 / 17: a missing column O is flagged — never replaced by another value")
+  assert.equal(sp.rows.find((r) => r.row === 11)!.terms!.initialBalance, null, "…no balance (not K × L, not F)")
+  assert.deepEqual(sp.rows.find((r) => r.row === 16)!.reasons, ["Column O (remaining loan balance): “abc” isn't a number — flagged for review"])
+  assert.match(sp.rows.find((r) => r.row === 17)!.reasons[0], /Column O \(remaining loan balance\) is negative/)
+  const p5 = sp.rows.find((r) => r.row === 5)!
+  assert.deepEqual([p5.terms!.initialBalance, p5.source!.financedAmount, p5.source!.pendingEmi! * p5.source!.amount!], [9000, 300000, 12000], "1 / 2: the balance is column O (₹9,000) — not F (₹3,00,000), not K × L (₹12,000)")
+  assert.ok(p5.warnings.some((w) => w.startsWith("Column O ₹9,000.00 differs from PENDING EMI × AMOUNT (₹12,000.00)")), "…and the difference is shown in the preview")
+  assert.deepEqual([sp.totals.balances, sp.totals.sheetBalanceTotal], [9000 + 25000 + 12000 + 3000 + 400 + 50, 49000], "Σ column O of the loans to import; the sheet's =SUM(O…) row")
   assert.match(sp.rows.find((r) => r.row === 12)!.reasons[0], /AMOUNT: “abc” isn't a number/)
   assert.deepEqual(sp.rows.find((r) => r.row === 13)!.reasons, ["No LOAN ACCOUNT NUMBER"], "invalid rows are listed with the reason — never silently dropped")
   assert.match(sp.rows.find((r) => r.row === 14)!.reasons[0], /more than 15 digits/)
-  assert.ok(!Object.keys(sp.rows.find((r) => r.row === 15)!.source!.cells).some((c) => c > "N" || c.length > 1), "2: columns past N are never read")
+  assert.ok(!Object.keys(sp.rows.find((r) => r.row === 15)!.source!.cells).some((c) => c > "O" || c.length > 1), "2: columns past O are never read")
   assert.deepEqual(sp.sharedAccounts, [{ account: "800123222", rows: [5, 15] }])
-  const res = await api.emiLoans.importApply(book, "synthetic.xlsx", "2026-11-30", true)
-  assert.deepEqual(res, { imported: 7, processed: 0 }, "7 loans (2 need details); the 2 invalid rows aren't imported")
+  const res = await api.emiLoans.importApply(book, "synthetic.xlsx", "2026-11-30")
+  assert.deepEqual(res, { imported: 9, processed: 0 }, "9 loans (4 flagged for details / review); the 2 invalid rows aren't imported")
   const loanOf = (acc: string, vehicle?: string) => all().loans.find((l) => l.source.loanAccountNo === acc && (!vehicle || l.source.vehicle === vehicle))!
   const A = loanOf("800123222", "TEST BUS A")
-  assert.deepEqual([A.initialBalance, A.monthlyDebit, A.emiCount, A.firstDueDate], [12000, 4000, 3, "2026-12-01"], "derived: 3 × ₹4,000")
+  assert.deepEqual([A.initialBalance, A.balanceBasis, A.monthlyDebit, A.emiCount, A.firstDueDate, A.source.financedAmount], [9000, "SHEET", 4000, 3, "2026-12-01", 300000], "1: initial ₹9,000 straight from column O; K 3, L ₹4,000; F kept separately")
 
-  // 18: the initial balance corrected to ₹9,000 — reason required, audited with the previous and new value.
-  await assert.rejects(api.emiLoans.correct(A.id, "initialBalance", 9000, " "), /reason/i, "a correction needs a reason")
-  await assert.rejects(api.emiLoans.correct(A.id, "initialBalance", -5, "Bank statement"), /negative/)
-  await api.emiLoans.correct(A.id, "initialBalance", 9000, "Bank statement of 30-11-2026")
-  const corr = (await api.audit.list()).find((e) => e.recordId === A.id && e.action === "UPDATED")!
-  assert.deepEqual([corr.reason, corr.actor.role, corr.module, corr.changes.find((c) => c.field === "initialBalance")?.before, corr.changes.find((c) => c.field === "initialBalance")?.after], ["Bank statement of 30-11-2026", "DEV", "EMI", 12000, 9000], "who, why, previous and new value, when (event time)")
+  // 18: a flagged balance corrected — reason required, audited with the previous and new value.
+  const G = loanOf("BAD-O-G")
+  assert.deepEqual([stateOf(G.id).status, G.initialBalance], ["NEEDS_DETAILS", null], "6: flagged (column O unusable), never deducted")
+  await assert.rejects(api.emiLoans.correct(G.id, "initialBalance", 200, " "), /reason/i, "a correction needs a reason")
+  await assert.rejects(api.emiLoans.correct(G.id, "initialBalance", -5, "Bank statement"), /negative/)
+  await api.emiLoans.correct(G.id, "initialBalance", 200, "Bank statement of 30-11-2026")
+  const corr = (await api.audit.list()).find((e) => e.recordId === G.id && e.action === "UPDATED")!
+  assert.deepEqual([corr.reason, corr.actor.role, corr.module, corr.changes.find((c) => c.field === "initialBalance")?.before, corr.changes.find((c) => c.field === "initialBalance")?.after], ["Bank statement of 30-11-2026", "DEV", "EMI", null, 200], "who, why, previous and new value, when (event time)")
   assert.ok(corr.at)
-  assert.equal(all().loans.find((l) => l.id === A.id)!.source.pendingEmi, 3, "the imported values are never overwritten")
+  assert.deepEqual([all().loans.find((l) => l.id === G.id)!.source.cells.O.value, all().loans.find((l) => l.id === G.id)!.balanceBasis], ["abc", "ENTERED"], "the imported values are never overwritten; the basis says it was entered")
+  assert.equal(all().loans.find((l) => l.id === A.id)!.source.pendingEmi, 3)
 
   // 6: 1 Dec — ₹9,000 / ₹4,000 / 3 EMIs; 9: B is debited the same day.
   at("2026-12-01")
   const c1 = await api.emiProcessing.run()
   const nA1 = c1.find((n) => n.loanId === A.id)!
   assert.deepEqual([nA1.balanceBefore, nA1.amount, nA1.balanceAfter, nA1.emisBefore, nA1.emisAfter, nA1.status], [9000, 4000, 5000, 3, 2, "ACTIVE"], "cycle 1: ₹9,000 − ₹4,000 = ₹5,000; 3 → 2")
-  assert.deepEqual(c1.map((n) => all().loans.find((l) => l.id === n.loanId)!.source.vehicle).sort(), ["TEST BUS A", "TEST BUS A2", "TEST BUS B"], "9: every loan due on 1 Dec, together (the shared-account loan separately)")
+  assert.deepEqual(c1.map((n) => all().loans.find((l) => l.id === n.loanId)!.source.vehicle).sort(), ["LOAN G", "TEST BUS A", "TEST BUS A2", "TEST BUS B"], "9: every loan due on 1 Dec, together (the shared-account loan separately; G active since its balance was corrected)")
   assert.equal(stateOf(A.id).nextDue, "2027-01-01")
   // 14: the notification — every field, persisted.
   assert.deepEqual(
@@ -298,7 +326,7 @@ async function main() {
     for (const [name, call] of [
       ["emiLoans.list", () => api.emiLoans.list()],
       ["emiLoans.importPlan", () => api.emiLoans.importPlan(book, "x", "2026-11-30")],
-      ["emiLoans.importApply", () => api.emiLoans.importApply(book, "x", "2026-11-30", true)],
+      ["emiLoans.importApply", () => api.emiLoans.importApply(book, "x", "2026-11-30")],
       ["emiLoans.correct", () => api.emiLoans.correct(A.id, "monthlyDebit", 1, "test")],
       ["emiDeductions.list", () => api.emiDeductions.list()],
       ["emiDeductions.adjust", () => api.emiDeductions.adjust(dC.id, 5, "test")],
@@ -325,7 +353,7 @@ async function main() {
   assert.ok(!isBrowserOnlyMethod("diesel.list") && !isBrowserOnlyMethod("expenses.list"), "(other methods still resolve)")
   assert.match(readFileSync(fileURLToPath(new URL("../server/erp/http.ts", import.meta.url)), "utf8"), /if \(isBrowserOnlyMethod\(name\)\) return null/, "resolveMethod applies it")
 
-  console.log("EMI: Pvt ltd loan only, columns A–N, totals / headers / blanks skipped, shared accounts flagged, monthly dates (31st), ₹9,000 / ₹4,000 / 3 → ₹1,000 final → Completed, same-day loans, overdue months, reopen / refresh / two tabs without duplicates, notifications persisted, read / unread, Dev only, missing balances, corrections and adjustments audited: all checks passed")
+  console.log("EMI: Pvt ltd loan only, columns A–O (initial balance = column O, as stored), totals / headers / blanks skipped, shared accounts flagged, monthly dates (31st), ₹9,000 / ₹4,000 / 3 → ₹1,000 final → Completed, same-day loans, overdue months, reopen / refresh / two tabs without duplicates, notifications persisted, read / unread, Dev only, missing balances, corrections and adjustments audited: all checks passed")
 }
 
 /** A minimal .xlsx: "Pvt ltd loan" with the given cells (inline strings, numbers, formulas) and an empty "VTT Loan". */

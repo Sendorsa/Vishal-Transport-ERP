@@ -63,8 +63,25 @@ const METHODS: Record<string, Shape> = {
   "adbluePurchases.create": "as-is",
 }
 
-/** The methods an AdBlue profile may call — the same list for both (pinned in check:erp-db). */
+/**
+ * Adblue only — never Tata Adblue (owner, 7 Dec 2026): Vehicle Service → Maintenance (owner, 6 Dec 2026). Every bill;
+ * add, edit and add bill files. The supplier / item lists are read only: picked, never added or changed
+ * (canManageMaintenanceLists). No delete.
+ */
+const ADBLUE_METHODS: Record<string, Shape> = {
+  ...METHODS,
+  "maintenance.list": "as-is",
+  "maintenance.create": "as-is",
+  "maintenance.update": "as-is",
+  "maintenance.addAttachment": "as-is",
+  "maintenance.confirmAttachment": "as-is",
+  "maintenanceMasters.list": "as-is",
+}
+
+/** The methods both AdBlue profiles may call (pinned in check:erp-db). Adblue also has Maintenance: profileMethods. */
 export const PROFILE_METHODS = Object.keys(METHODS)
+/** The methods this AdBlue profile may call. */
+export const profileMethods = (role: Role) => Object.keys(role === "ADBLUE" ? ADBLUE_METHODS : METHODS)
 
 /**
  * `call` as this role may make it: unchanged for the Owner, Dev and Employee; for an AdBlue profile, only a listed
@@ -74,7 +91,8 @@ export const PROFILE_METHODS = Object.keys(METHODS)
  */
 export function profileCall<T>(role: Role, method: string, call: () => Promise<T>, scope?: ReadonlySet<string> | null): (() => Promise<unknown>) | null {
   if (!isAdBlueProfile(role)) return call
-  const shape = Object.hasOwn(METHODS, method) ? METHODS[method] : undefined
+  const methods = role === "ADBLUE" ? ADBLUE_METHODS : METHODS
+  const shape = Object.hasOwn(methods, method) ? methods[method] : undefined
   if (!shape) return null
   if (shape === "empty") return async () => []
   if (shape === "zero") return async () => 0

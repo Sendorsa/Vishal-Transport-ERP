@@ -82,8 +82,9 @@ for (const s of [OUT, ACTIVE, NOT_APPROVED, DISABLED, INVITED, UNCONFIGURED])
   const routes = walk(appDir).map((d) => "/" + d.slice(appDir.length + 1).split("/").filter(Boolean).map((seg) => ({ "[company]": "tepl", "[month]": "2026-11", "[vehicle]": "veh_1", "[id]": "x1" })[seg] ?? seg).join("/")).map((r) => (r === "/" ? r : r.replace(/\/$/, "")))
   assert.ok(routes.length >= 30 && routes.includes("/diesel/tepl/2026-11/veh_1"), "every page route found")
   const expectAllowed: Record<"TATA_ADBLUE" | "ADBLUE", string[]> = {
-    TATA_ADBLUE: ["/adblue", "/diesel", "/diesel/tepl", "/diesel/tepl/2026-11", "/diesel/tepl/2026-11/veh_1"],
-    ADBLUE: ["/adblue", "/diesel", "/diesel/tepl", "/diesel/tepl/2026-11", "/diesel/tepl/2026-11/veh_1", "/diesel/monthly-master", "/diesel/quarterly-master", "/diesel/yearly-master"],
+    // + Vehicle Service → Maintenance for Adblue (owner, 6 Dec 2026): the register, the Monthly Sheet and each bill.
+    TATA_ADBLUE: ["/adblue", "/diesel", "/diesel/tepl", "/diesel/tepl/2026-11", "/diesel/tepl/2026-11/veh_1"], // never Maintenance (owner, 7 Dec 2026)
+    ADBLUE: ["/adblue", "/diesel", "/diesel/tepl", "/diesel/tepl/2026-11", "/diesel/tepl/2026-11/veh_1", "/diesel/monthly-master", "/diesel/quarterly-master", "/diesel/yearly-master", "/maintenance", "/maintenance/monthly-sheet", "/maintenance/x1"],
   }
   for (const role of ["TATA_ADBLUE", "ADBLUE"] as const) {
     const s: AuthState = { ...ACTIVE, role }
@@ -140,7 +141,12 @@ for (const s of [OUT, ACTIVE, NOT_APPROVED, DISABLED, INVITED, UNCONFIGURED])
     for (const r of SETTINGS_URLS) assert.equal(to(r, { ...ACTIVE, role }), home, `${role}: ${r} ${home === "allow" ? "allowed" : "denied"}`)
   for (const role of ["EMP1", "EMPLOYEE"] as const) assert.equal(to("/settings-report", { ...ACTIVE, role }), "allow", `${role}: only the Settings pages are gated, not a look-alike path`)
   for (const role of ["TATA_ADBLUE", "ADBLUE"] as const) for (const r of expense) assert.equal(to(r, { ...ACTIVE, role }), "/adblue", `${role}: ${r} refused`)
-  for (const role of ["TATA_ADBLUE", "ADBLUE"] as const) for (const r of ["/maintenance", "/maintenance/monthly-sheet", "/maintenance/mnt_1"]) assert.equal(to(r, { ...ACTIVE, role }), "/adblue", `${role}: ${r} refused (no Maintenance)`)
+  // Adblue opens Maintenance (owner, 6 Dec 2026), Tata Adblue never (owner, 7 Dec 2026) — neither a look-alike path or an escape.
+  for (const role of ["TATA_ADBLUE", "ADBLUE"] as const) {
+    for (const r of ["/maintenance", "/maintenance/monthly-sheet", "/maintenance/mnt_1", "/maintenance/mnt_1?from=sheet"])
+      assert.equal(to(r, { ...ACTIVE, role }), role === "ADBLUE" ? "allow" : "/adblue", `${role}: ${r} ${role === "ADBLUE" ? "allowed" : "refused"} (Maintenance)`)
+    for (const r of ["/maintenance-report", "/maintenance/../settings", "/emi", "/emi/emi_1", "/emi-notifications"]) assert.equal(to(r, { ...ACTIVE, role }), "/adblue", `${role}: ${r} refused`)
+  }
 }
 
 /* ---------------------------------------------------------------- the proxy runs on every page, not on assets or the OAuth callback */

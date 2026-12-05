@@ -2,11 +2,13 @@
  * Finance → EMI (owner, 5 Dec 2026). Pure rules — no storage, no UI — so the browser API today and a server job later
  * run exactly the same code.
  *
- *   Import      "Pvt ltd loan" sheet only, columns A–N only (VTT Loan and every column past N are never read). A loan row
- *               = a row with a SL NO or a LOAN ACCOUNT NUMBER; TOTAL rows, headers, the title and blank-text rows are
+ *   Import      "Pvt ltd loan" sheet only, columns A–O only (VTT Loan and every column past O are never read). A loan row
+ *               = a row with a SL NO or a LOAN ACCOUNT NUMBER; TOTAL rows, headers, the title and other non-loan rows are
  *               skipped with their reason. One loan per row (a shared account number is flagged, not merged).
- *   Balance     Initial outstanding = PENDING EMI × AMOUNT (the sheet has no balance column), used only once the Owner
- *               confirms it in the preview; a row without either → Needs details.
+ *   Balance     Initial outstanding = column O, the remaining loan balance, exactly as the sheet stores it (owner, 5 Dec
+ *               2026) — never calculated (not K × L, not the financed amount). O blank, not a number, negative or with
+ *               more than 2 decimals → flagged for review (no balance: never deducted until corrected). K = the pending
+ *               EMI count, L = the monthly bank debit, F = the financed amount (kept separately).
  *   Schedule    The debit day = the START DATE's day. The first EMI = the first debit day after the date the PENDING
  *               EMI counts were as of (chosen in the preview); then monthly, on the same day — clamped to the last day
  *               of a shorter month (31 → 28 / 29 / 30) without changing the debit day.
@@ -21,8 +23,8 @@ import { round2 } from "@/lib/format"
 import type { EmiAdjustment, EmiDeduction, EmiLoan, EmiLoanStatus, EmiSourceRow } from "@/lib/types"
 
 export const EMI_SHEET = "Pvt ltd loan"
-export const EMI_LAST_COLUMN = "N"
-export const EMI_COLUMNS = "ABCDEFGHIJKLMN".split("")
+export const EMI_LAST_COLUMN = "O"
+export const EMI_COLUMNS = "ABCDEFGHIJKLMNO".split("")
 
 export const EMI_STATUS_LABEL: Record<EmiLoanStatus, string> = { ACTIVE: "Active", COMPLETED: "Completed", NEEDS_DETAILS: "Needs details", NEEDS_REVIEW: "Needs review" }
 
@@ -95,8 +97,11 @@ export interface EmiImportPlan {
   countsAsOf: string | null
   rows: EmiImportRow[]
   counts: Record<EmiRowOutcome, number> & { scanned: number; toImport: number }
-  /** Σ AMOUNT of the loan rows vs the sheet's GRAND TOTAL (column N). */
-  totals: { monthlyDebits: number; grandTotal: number | null; derivedBalances: number }
+  /**
+   * Σ AMOUNT (L) of the loan rows vs the sheet's GRAND TOTAL (N); Σ column O of the loans to import vs the sheet's own
+   * `=SUM(O…)` total row (null when it has none).
+   */
+  totals: { monthlyDebits: number; grandTotal: number | null; balances: number; sheetBalanceTotal: number | null }
   /** Account numbers on more than one row: each row is its own loan. */
   sharedAccounts: { account: string; rows: number[] }[]
 }
@@ -119,7 +124,7 @@ function accountText(c: XlsxCell | undefined): { value: string; error: string | 
 const TOTAL = /^(sub\s*)?(grand\s*)?total$/i
 
 /**
- * The preview of an import: every row of the sheet that holds anything (columns A–N), classified. `countsAsOf` null =
+ * The preview of an import: every row of the sheet that holds anything (columns A–O), classified. `countsAsOf` null =
  * not chosen yet (rows are still classified; no due date is worked out). `existing`: loans already imported (a row
  * imported before is ALREADY_IMPORTED, so importing the same file again adds nothing).
  */
@@ -130,6 +135,7 @@ export function planEmiImport(
   const out: EmiImportRow[] = []
   const imported = new Set(opts.existing.map((l) => `${l.source.sheet}|${l.source.row}|${l.source.loanAccountNo}`))
   let grandTotal: number | null = null
+  let sheetBalanceTotal: number | null = null
   for (const [row, cells] of [...sheet.rows.entries()].sort((a, b) => a[0] - b[0])) {
     const at = (col: string) => (colNumber(col) <= colNumber(EMI_LAST_COLUMN) ? cells.get(col) : undefined)
     const skip = (reason: string) => out.push({ row, serialNo: null, outcome: "SKIPPED", reasons: [reason], warnings: [], source: null, terms: null, dueNow: 0 })
@@ -142,10 +148,13 @@ export function planEmiImport(
       skip("Column headers")
       continue
     }
+    const o = at("O")
+    if (o?.formula && /^=SUM\(O/i.test(o.formula) && num(o).value !== null) sheetBalanceTotal = num(o).value // the sheet's own Σ of column O
     const totalCell = EMI_COLUMNS.find((c) => TOTAL.test(text(at(c))))
     if (totalCell) {
       const l = at("L")
-      skip(`${text(at(totalCell)).toUpperCase()} row${l?.formula ? ` (${l.formula} = ${l.raw})` : ""} — a subtotal of the loans above it, not a loan`)
+      const sums = [l, o].filter((c) => c?.formula && /^=SUM/i.test(c.formula)).map((c) => `${c!.ref} ${c!.formula} = ${c!.raw}`)
+      skip(`${text(at(totalCell)).toUpperCase()} row${sums.length ? ` (${sums.join("; ")})` : ""} — a subtotal of the loans above it, not a loan`)
       continue
     }
     const serial = num(at("B")).value
@@ -164,6 +173,7 @@ export function planEmiImport(
     const pending = num(at("K"))
     const amount = num(at("L"))
     const financed = num(at("F"))
+    const remaining = num(o)
     const debit = accountText(at("E"))
     const source: EmiSourceRow = {
       file: opts.file,
@@ -181,6 +191,7 @@ export function planEmiImport(
       pendingEmi: pending.value,
       amount: amount.value,
       company: text(at("M")),
+      remainingBalance: remaining.value,
       cells: Object.fromEntries(EMI_COLUMNS.filter((c) => at(c)).map((c) => [c, { value: at(c)!.raw, formula: at(c)!.formula }])),
     }
     if (!account.value) reasons.push("No LOAN ACCOUNT NUMBER")
@@ -199,8 +210,25 @@ export function planEmiImport(
     const amountOk = debitAmount !== null && debitAmount >= 0
     if (!countOk) reasons.push(pending.error ? `PENDING EMI: ${pending.error}` : count === null ? "No PENDING EMI" : `PENDING EMI ${count} isn't a whole number of EMIs`)
     if (!amountOk) reasons.push(amount.error ? `AMOUNT: ${amount.error}` : debitAmount === null ? "No AMOUNT (monthly debit)" : "AMOUNT is negative")
-    const balance = countOk && amountOk ? round2(count! * debitAmount!) : null
+    // Column O = the remaining balance, used as stored — never calculated; anything unusable is flagged for review.
+    const oValue = remaining.value
+    const oProblem = !o || (!text(o) && !o.formula)
+      ? `Column O (remaining loan balance) is blank — flagged for review`
+      : remaining.error
+        ? `Column O (remaining loan balance): ${remaining.error} — flagged for review`
+        : oValue === null
+          ? `Column O (remaining loan balance) has no value — flagged for review`
+          : oValue < 0
+            ? `Column O (remaining loan balance) is negative (${oValue}) — flagged for review`
+            : round2(oValue) !== oValue
+              ? `Column O (remaining loan balance) ${oValue} has more than 2 decimals — flagged for review`
+              : null
+    if (oProblem) reasons.push(oProblem)
+    const balance = oProblem ? null : oValue
     const completed = balance === 0
+    if (balance !== null && countOk && amountOk && round2(count! * debitAmount!) !== balance)
+      warnings.push(`Column O ${fmtNum(balance)} differs from PENDING EMI × AMOUNT (${fmtNum(round2(count! * debitAmount!))}) — column O is used`)
+    if (balance !== null && balance > 0 && countOk && count === 0) reasons.push(`PENDING EMI is 0 but column O shows ${fmtNum(balance)} outstanding — flagged for review`)
     if (!completed) {
       if (!start.iso) reasons.push(start.error ? `START DATE: ${start.error}` : "No START DATE — the debit day is unknown")
       if (amountOk && debitAmount === 0) reasons.push("AMOUNT is 0 with EMIs pending")
@@ -225,7 +253,7 @@ export function planEmiImport(
       reasons,
       warnings,
       source,
-      terms: { initialBalance: balance, balanceBasis: "DERIVED", monthlyDebit: amountOk ? debitAmount : null, emiCount: countOk ? count : null, startDate: start.iso, firstDueDate: firstDue },
+      terms: { initialBalance: balance, balanceBasis: "SHEET", monthlyDebit: amountOk ? debitAmount : null, emiCount: countOk ? count : null, startDate: start.iso, firstDueDate: firstDue },
       dueNow,
     })
   }
@@ -250,7 +278,8 @@ export function planEmiImport(
     totals: {
       monthlyDebits: round2(loanRows.reduce((t, r) => t + (r.source!.amount ?? 0), 0)),
       grandTotal,
-      derivedBalances: round2(out.filter((r) => r.terms).reduce((t, r) => t + (r.terms!.initialBalance ?? 0), 0)),
+      balances: round2(out.filter((r) => r.terms).reduce((t, r) => t + (r.terms!.initialBalance ?? 0), 0)),
+      sheetBalanceTotal,
     },
     sharedAccounts,
   }
@@ -355,6 +384,8 @@ export function correctionValue(field: EmiCorrectable, value: unknown): { value:
   return n >= 0 ? { value: round2(n) } : { error: "The balance can't be negative" }
 }
 
+/** A rupee figure for messages built here (Indian grouping, 2 decimals). */
+const fmtNum = (n: number) => `₹${n.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
 /** dd-MM-yyyy (the app's date format) without a date library — for messages built here. */
 const fmt = (d: string) => `${d.slice(8, 10)}-${d.slice(5, 7)}-${d.slice(0, 4)}`
 

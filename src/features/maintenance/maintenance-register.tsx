@@ -17,6 +17,7 @@ import { invoiceActions, monthInvoices, NO_FILTERS, OFFICE_LABEL, sumTotals, typ
 import { canEditMonth } from "@/domain/month-lock"
 import { cleanupMaintenanceFiles } from "@/lib/api/hooks"
 import { useCan, useCurrentMonth, useRole } from "@/lib/app-state"
+import { canManageMaintenanceLists } from "@/lib/permissions"
 import { formatDate, formatINR, formatNumber, todayISO } from "@/lib/format"
 import { cn } from "@/lib/utils"
 import { maintenanceFilterOptions, useMaintenanceData } from "./maintenance-data"
@@ -94,7 +95,6 @@ export function MaintenanceRegister() {
 
   if (!can("maintenance")) return <NoAccess what="Maintenance" />
   const mayCreate = can("maintenance", "create")
-  const mayEdit = can("maintenance", "edit")
   const may = invoiceActions((a) => can("maintenance", a))
   const open = (v: MaintenanceView) => canEditMonth(role, v.date.slice(0, 7), today, d.locks)
   if (!d.ready) return <PageSkeleton />
@@ -113,7 +113,7 @@ export function MaintenanceRegister() {
                 <CalendarDays /> Monthly Sheet
               </Link>
             </Button>
-            {(mayCreate || mayEdit) && (
+            {canManageMaintenanceLists(role) && (
               <Button variant="outline" onClick={() => setLists(true)}>
                 <Settings2 /> Lists
               </Button>

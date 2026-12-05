@@ -23,7 +23,7 @@ import { useEmiAutoProcess, useEmiData } from "./emi-data"
 import { NotificationCard } from "./emi-notifications"
 import { EmiStatusBadge } from "./emi-register"
 
-const SHEET_HEADERS: Record<string, string> = { A: "—", B: "SL NO", C: "DATE", D: "LOAN ACCOUNT NUMBER", E: "DEBIT ACCOUNT", F: "FINANCED AMOUNT", G: "INVOICE NUMBER", H: "VEHICLE TYPE", I: "START DATE", J: "END DATE", K: "PENDING EMI", L: "AMOUNT", M: "Company / reference", N: "GRAND TOTAL" }
+const SHEET_HEADERS: Record<string, string> = { A: "—", B: "SL NO", C: "DATE", D: "LOAN ACCOUNT NUMBER", E: "DEBIT ACCOUNT", F: "FINANCED AMOUNT", G: "INVOICE NUMBER", H: "VEHICLE TYPE", I: "START DATE", J: "END DATE", K: "PENDING EMI", L: "AMOUNT", M: "Company / reference", N: "GRAND TOTAL", O: "REMAINING LOAN BALANCE" }
 
 /** One loan: its original sheet row, terms, state, every deduction (with adjustments) and its notifications. */
 export function EmiLoanDetail({ id }: { id: string }) {
@@ -71,7 +71,7 @@ export function EmiLoanDetail({ id }: { id: string }) {
           </CardHeader>
           <CardContent className="grid grid-cols-2 gap-x-4 gap-y-3 text-sm">
             <Fact label="Current outstanding balance" value={state.balance !== null ? formatINR(state.balance) : "—"} strong />
-            <Fact label="Initial outstanding balance" value={loan.initialBalance !== null ? formatINR(loan.initialBalance) : "—"} hint={loan.balanceBasis === "DERIVED" ? "PENDING EMI × AMOUNT, confirmed at import" : "entered by a correction"} />
+            <Fact label="Initial outstanding balance" value={loan.initialBalance !== null ? formatINR(loan.initialBalance) : "—"} hint={loan.balanceBasis === "SHEET" ? "column O (remaining loan balance), as imported" : loan.balanceBasis === "DERIVED" ? "PENDING EMI × AMOUNT (earlier import)" : "entered by a correction"} />
             <Fact label="Monthly bank debit" value={loan.monthlyDebit !== null ? formatINR(loan.monthlyDebit) : "—"} />
             <Fact label="Total deducted" value={formatINR(state.deducted)} hint={`${state.deductions} EMI${state.deductions === 1 ? "" : "s"}`} />
             <Fact label="EMIs (original → remaining)" value={`${loan.emiCount ?? "—"} → ${state.remaining ?? "—"}`} hint={`pending as of ${formatDate(loan.countsAsOf)}`} />

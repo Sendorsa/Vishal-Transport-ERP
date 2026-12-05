@@ -10,7 +10,7 @@ import type { Role } from "@/lib/types"
 
 async function main() {
   const { api } = await import("./index")
-  const { can, RESOURCES, DEV_ONLY, UNRELEASED, ROLES, roleLabel, hasOwnerAuthority, canBypassMonthLock, canSetMonthLock, canChangeAdBluePurchases, isAdBlueProfile, canDelete, canLockExpenseMonths, expenseSectionAllowed, hasHiddenExpenseSections, canAddBrokers } = await import("@/lib/permissions")
+  const { can, RESOURCES, canManageMaintenanceLists, DEV_ONLY, UNRELEASED, ROLES, roleLabel, hasOwnerAuthority, canBypassMonthLock, canSetMonthLock, canChangeAdBluePurchases, isAdBlueProfile, canDelete, canLockExpenseMonths, expenseSectionAllowed, hasHiddenExpenseSections, canAddBrokers } = await import("@/lib/permissions")
   const { currentRole } = await import("@/lib/app-state")
   const { canEditMonth } = await import("@/domain/month-lock")
   const { actorLabel } = await import("@/domain/audit")
@@ -61,15 +61,19 @@ async function main() {
   assert.deepEqual(ROLES.map((x) => x.value).filter(hasHiddenExpenseSections), ["EMP1"])
   assert.deepEqual(ROLES.map((x) => x.value).filter(canAddBrokers), ["OWNER", "DEV"], "the broker list: the Owner and Dev (never EMP1, although it adds entries)")
   assert.deepEqual([roleLabel("TATA_ADBLUE"), roleLabel("ADBLUE")], ["Tata Adblue", "Adblue"])
-  // The AdBlue profiles (owner, 11 Nov 2026): Diesel read-only and AdBlue, nothing else — and no Owner-level control.
+  // The AdBlue profiles (owner, 11 Nov 2026): Diesel read-only and AdBlue — and, for Adblue only, Maintenance view / add /
+  // edit (owner, 6 / 7 Dec 2026; never delete, never the lists; Tata Adblue none) — nothing else, no Owner-level control. Never EMI.
   for (const role of ["TATA_ADBLUE", "ADBLUE"] as const) {
     assert.ok(isAdBlueProfile(role))
     for (const r of RESOURCES)
-      for (const a of actions) assert.equal(can(role, r, a), (r === "adblue" && a !== "delete") || (r === "diesel" && a === "view"), `${role} ${r}:${a}`)
+      for (const a of actions)
+        assert.equal(can(role, r, a), (r === "adblue" && a !== "delete") || (r === "diesel" && a === "view") || (role === "ADBLUE" && r === "maintenance" && (a === "view" || a === "create" || a === "edit")), `${role} ${r}:${a}`)
+    assert.equal(canManageMaintenanceLists(role), false, `${role}: never the Maintenance lists`)
     assert.ok(!hasOwnerAuthority(role) && !canSetMonthLock(role) && !canBypassMonthLock(role), `${role}: no Owner-level control`)
     assert.ok(!canChangeAdBluePurchases(role, "edit") && !canChangeAdBluePurchases(role, "delete"), `${role}: adds bulk purchases, never changes them`)
     assert.equal(canEditMonth(role, "2020-01", todayISO(), []), false, `${role} follows the month lock`)
   }
+  for (const role of ["OWNER", "DEV", "EMPLOYEE", "EMP1"] as const) assert.equal(canManageMaintenanceLists(role), true, `${role}: keeps the Maintenance lists`)
   for (const role of ["OWNER", "DEV", "EMPLOYEE"] as const) {
     assert.ok(!isAdBlueProfile(role))
     assert.ok(canChangeAdBluePurchases(role, "edit"), `${role} still edits AdBlue purchases`)
@@ -144,26 +148,28 @@ async function main() {
   for (const role of ["TATA_ADBLUE", "ADBLUE"] as const) assert.ok(["/road-tax", "/insurance"].every((p) => !unreleasedPageAllowed(role, p)), `${role}: no Expense page`)
   for (const role of ["OWNER", "EMPLOYEE", "EMP1"] as const) assert.ok(!shown(role).includes("Trips"), `${role}: Trips stays out of the sidebar`)
   // Vehicle Service → Maintenance (owner, 4 Dec 2026): Dev and the Owner view / add / edit / delete; the Employee and EMP 1
-  // view / add / edit, never delete; the AdBlue profiles nothing — the permission, the sidebar, the phone drawer and every
+  // view / add / edit, never delete; Adblue view / add / edit, never delete (owner, 6 Dec 2026); Tata Adblue nothing (owner,
+  // 7 Dec 2026) — the permission, the sidebar, the phone drawer and every
   // page through the gate. Tyre stays exactly as it was.
   {
     const { gate } = await import("@/lib/auth/gate")
     const nav = await import("@/components/layout/nav")
     const roles = ["DEV", "OWNER", "EMPLOYEE", "EMP1", "TATA_ADBLUE", "ADBLUE"] as const
     const actions = ["view", "create", "edit", "delete"] as const
+    const noDelete = [true, true, true, false]
     const none = [false, false, false, false]
-    assert.deepEqual(roles.map((r) => actions.map((a) => can(r, "maintenance", a))), [[true, true, true, true], [true, true, true, true], [true, true, true, false], [true, true, true, false], none, none],
-      "Maintenance: Dev / Owner everything; Employee / EMP 1 view, add, edit — no delete; the AdBlue profiles nothing")
+    assert.deepEqual(roles.map((r) => actions.map((a) => can(r, "maintenance", a))), [[true, true, true, true], [true, true, true, true], noDelete, noDelete, none, noDelete],
+      "Maintenance: Dev / Owner everything; Employee / EMP 1 / Adblue view, add, edit — no delete; Tata Adblue nothing")
     assert.deepEqual(roles.map((r) => actions.map((a) => can(r, "tyres", a))),
       [[true, true, true, true], [true, true, true, true], [true, true, true, false], [true, true, true, false], none, none], "Tyre permissions unchanged")
-    assert.deepEqual(roles.map((r) => shown(r).includes("Maintenance")), [true, true, true, true, false, false], "Maintenance in the sidebar: Dev, Owner, Employee, EMP 1")
-    assert.deepEqual(roles.map((r) => nav.navFor(r).some((i) => i.title === "Maintenance")), [true, true, true, true, false, false], "…and in the phone drawer (More)")
+    assert.deepEqual(roles.map((r) => shown(r).includes("Maintenance")), [true, true, true, true, false, true], "Maintenance in the sidebar: every role but Tata Adblue")
+    assert.deepEqual(roles.map((r) => nav.navFor(r).some((i) => i.title === "Maintenance")), [true, true, true, true, false, true], "…and in the phone drawer (More)")
     assert.ok(roles.every((r) => !nav.mobileTabs(r).some((i) => i.title === "Maintenance")), "never a phone tab slot")
     assert.deepEqual(roles.map((r) => shown(r).includes("Tyre")), [true, true, true, true, false, false], "Tyre's sidebar entry unchanged")
     for (const r of roles) {
       const state = { configured: true, signedIn: true, status: "ACTIVE", role: r } as never
       const pages = ["/maintenance", "/maintenance/monthly-sheet", "/maintenance/mnt_x1", "/maintenance/mnt_x1?from=sheet"]
-      assert.deepEqual(pages.map((p) => gate(p, state).action), Array(pages.length).fill(r === "TATA_ADBLUE" || r === "ADBLUE" ? "redirect" : "allow"), `${r}: Maintenance pages by direct URL`)
+      assert.deepEqual(pages.map((p) => gate(p, state).action), Array(pages.length).fill(r === "TATA_ADBLUE" ? "redirect" : "allow"), `${r}: Maintenance pages by direct URL`)
       assert.equal(gate("/tyre", state).action, r === "TATA_ADBLUE" || r === "ADBLUE" ? "redirect" : "allow", `${r}: /tyre unchanged`)
     }
   }
@@ -211,11 +217,13 @@ async function main() {
   for (const role of ["OWNER", "EMPLOYEE"] as const) {
     assert.ok(navFor(role).some((i) => i.href === "/vehicles"), `${role}: Vehicles is in the phone drawer (More)`)
   }
-  // The AdBlue profiles: AdBlue, then Diesel — the whole sidebar, drawer and tab bar.
+  // The AdBlue profiles: AdBlue, then Diesel — and for Adblue, Maintenance (owner, 6 / 7 Dec 2026) — the whole sidebar and
+  // drawer; the tab bar stays AdBlue and Diesel (Maintenance sits under More). Never EMI.
   for (const role of ["TATA_ADBLUE", "ADBLUE"] as const) {
-    assert.deepEqual(navFor(role).map((i) => i.title), ["AdBlue", "Diesel"], `${role} sidebar`)
+    const items = role === "ADBLUE" ? ["AdBlue", "Diesel", "Maintenance"] : ["AdBlue", "Diesel"]
+    assert.deepEqual(navFor(role).map((i) => i.title), items, `${role} sidebar`)
     assert.deepEqual(tabs(role), ["AdBlue", "Diesel"], `${role} tabs`)
-    assert.deepEqual([...shown(role)].sort(), ["AdBlue", "Diesel"])
+    assert.deepEqual([...shown(role)].sort(), items)
   }
   for (const r of ROLES) {
     assert.equal(mobileTabs(r.value).length, isAdBlueProfile(r.value) ? 2 : 4, `${r.label}: its tabs`)
@@ -351,7 +359,7 @@ async function main() {
     }
     // Every edit path of the API (owner, 18 Nov 2026): the Owner, Dev and Employee pass the permission check wherever they
     // hold the module (the Employee: every module but Settings) — an edit never needs the right to delete. The AdBlue
-    // profiles pass only where their own rules allow (AdBlue entries; never Diesel, masters or money).
+    // profiles pass only where their own rules allow (AdBlue entries, Maintenance bills; never Diesel, masters or money).
     const { PermissionError } = await import("@/lib/api")
     const editors = Object.entries(api).filter(([, g]) => typeof (g as { update?: unknown }).update === "function").map(([ns]) => ns).filter((ns) => ns !== "settings") // settings.update(patch) takes no id: section 9 pins it
     assert.ok(["tankerTransfers", "tankerAdjustments", "tankerLoads", "diesel", "adblue", "tyrePayments", "adbluePayments"].every((ns) => editors.includes(ns)), `every edit path found (${editors.join(", ")})`)
@@ -366,7 +374,9 @@ async function main() {
     }
     for (const role of ["TATA_ADBLUE", "ADBLUE"] as const) {
       setRole(role)
-      for (const ns of editors) if (ns !== "adblue") assert.equal(await editOutcome(ns), "refused", `${role}: ${ns}.update refused`)
+      // + Adblue: Maintenance bills (owner, 6 Dec 2026) — never the Maintenance lists; Tata Adblue no Maintenance (7 Dec 2026).
+      const passes = (ns: string) => ns === "adblue" || (role === "ADBLUE" && ns === "maintenance")
+      for (const ns of editors) assert.equal(await editOutcome(ns), passes(ns) ? "passed" : "refused", `${role}: ${ns}.update ${passes(ns) ? "passes" : "refused"}`)
     }
     setRole("OWNER")
     await api.fuelStationPayments.remove(empPay.id, "Employee correction")
@@ -467,7 +477,11 @@ async function main() {
   // (On the shared database the method list refuses them first, and RLS again: check:erp-db 12d.)
   {
     const { isReadMethod } = await import("./reads")
-    const allowed = ["adblue.create", "adblue.update", "adbluePurchases.create"] // adblue.remove: Owner and Dev only (16 Nov 2026)
+    // adblue.remove: Owner and Dev only (16 Nov 2026). Adblue's Maintenance bills (owner, 6 Dec 2026): add / edit / add
+    // files — tested in check:maintenance; maintenance.remove / removeAttachment and every maintenanceMasters write stay
+    // refused here. Tata Adblue: every Maintenance write refused (owner, 7 Dec 2026).
+    const common = ["adblue.create", "adblue.update", "adbluePurchases.create"]
+    const allowedFor = (role: "ADBLUE" | "TATA_ADBLUE") => role === "ADBLUE" ? [...common, "maintenance.create", "maintenance.update", "maintenance.addAttachment", "maintenance.confirmAttachment"] : common
     // Writes whose permission depends on the input: the inputs the UI's combined flows use.
     const args: Record<string, unknown[]> = {
       "settings.update": [{ vehicleTypes: [] }],
@@ -481,7 +495,7 @@ async function main() {
       for (const [ns, group] of Object.entries(api))
         for (const [m, fn] of Object.entries(group as Record<string, unknown>)) {
           const name = `${ns}.${m}`
-          if (typeof fn !== "function" || isReadMethod(ns, m) || allowed.includes(name)) continue
+          if (typeof fn !== "function" || isReadMethod(ns, m) || allowedFor(role).includes(name)) continue
           await assert.rejects(
             async () => (fn as (...a: unknown[]) => Promise<unknown>)(...(args[name] ?? [])),
             (e: Error) => /can't|^Only (the Owner or Dev|Dev)/.test(e.message),

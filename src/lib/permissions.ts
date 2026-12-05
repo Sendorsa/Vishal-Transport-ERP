@@ -87,8 +87,10 @@ const MAP: Record<Role, Permission[]> = {
   EMP1: [...EMPLOYEE_ACCESS.filter((p) => p !== "expenses:*"), "expenses:view", "expenses:create", "expenses:edit"],
   // Owner's instruction, 11 Nov 2026: AdBlue (entries create / edit / delete, bulk purchases) and Diesel read-only.
   // Tata Adblue is further limited to the customers Dev assigns (customerScope in src/lib/identity.ts, RLS).
-  TATA_ADBLUE: ["diesel:view", "adblue:*"],
-  ADBLUE: ["diesel:view", "adblue:*"],
+  // Maintenance (owner, 6 Dec 2026): view, add and edit bills (and add bill files) — never delete (canDelete), never the
+  // supplier / item lists (canManageMaintenanceLists); Tata Adblue only for its granted customers' vehicles.
+  TATA_ADBLUE: ["diesel:view", "adblue:*"], // never Maintenance (owner, 7 Dec 2026)
+  ADBLUE: ["diesel:view", "adblue:*", "maintenance:view", "maintenance:create", "maintenance:edit"],
 }
 
 /**
@@ -179,3 +181,10 @@ export const LEGACY_ROLES: { value: LegacyRole; label: string }[] = [
 export function roleLabel(role: Role | LegacyRole) {
   return [...ROLES, ...LEGACY_ROLES].find((r) => r.value === role)?.label ?? role
 }
+
+/**
+ * Adding, renaming, archiving or restoring a Maintenance supplier / item (the Lists): every role that adds or edits bills
+ * — but not the AdBlue profiles (owner, 6 Dec 2026: they enter and edit bills, picking existing list entries only).
+ * The database: the restrictive "Maintenance lists: not the AdBlue profiles" rule (migration 20261206000000).
+ */
+export const canManageMaintenanceLists = (role: Role) => (can(role, "maintenance", "create") || can(role, "maintenance", "edit")) && !isAdBlueProfile(role)

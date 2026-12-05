@@ -5,7 +5,8 @@
  * database's engine is check:erp-db.
  *   1. Who may do what — all six roles: the permission, the sidebar and phone drawer, every Maintenance page by direct
  *      URL, the bill actions the screens offer. Dev / Owner: everything; Employee / EMP 1: view, add, edit — never
- *      delete; Tata Adblue / Adblue: nothing.
+ *      delete; Adblue (owner, 6 Dec 2026): view, add, edit — never delete, never the supplier / item lists; Tata
+ *      Adblue: nothing (owner, 7 Dec 2026).
  *   2. The API as each role: reads, list entries, create, edit and delete refused exactly as above.
  *   3. Bills: base = Σ item prices, tax SGST + CGST (odd paise) and IGST = calculateTax; company from the vehicle's
  *      assignment on the date; Office / No Customer only when chosen and only without a customer; validation.
@@ -41,8 +42,9 @@ const MATRIX: Record<R, { view: boolean; create: boolean; edit: boolean; delete:
   OWNER: { view: true, create: true, edit: true, delete: true },
   EMPLOYEE: { view: true, create: true, edit: true, delete: false },
   EMP1: { view: true, create: true, edit: true, delete: false },
+  // Owner, 6 / 7 Dec 2026: Adblue views, adds and edits bills — never delete; Tata Adblue has no Maintenance access.
   TATA_ADBLUE: { view: false, create: false, edit: false, delete: false },
-  ADBLUE: { view: false, create: false, edit: false, delete: false },
+  ADBLUE: { view: true, create: true, edit: true, delete: false },
 }
 
 async function main() {
@@ -70,7 +72,14 @@ async function main() {
     for (const p of pages) assert.deepEqual(gate(p, state), m.view ? { action: "allow" } : { action: "redirect", to: home }, `${r}: ${p} by direct URL`)
     assert.deepEqual(M.invoiceActions((a) => can(r, "maintenance", a)), { edit: m.edit, delete: m.delete, removeAttachment: m.delete }, `${r}: the bill actions the screens offer`)
   }
-  assert.equal(gate("/maintenance-report", { configured: true, signedIn: true, status: "ACTIVE", role: "TATA_ADBLUE" }).action, "redirect", "the AdBlue profiles reach only AdBlue and Diesel anyway")
+  for (const r of ["TATA_ADBLUE", "ADBLUE"] as const) {
+    const st = { configured: true, signedIn: true, status: "ACTIVE" as const, role: r }
+    assert.equal(gate("/maintenance-report", st).action, "redirect", `${r}: a look-alike path is still refused`)
+    assert.equal(gate("/maintenance/../settings", st).action, "redirect", `${r}: no way out of /maintenance`)
+    for (const p of ["/emi", "/emi-notifications", "/emi/emi_1", "/tyre", "/payments"]) assert.equal(gate(p, st).action, "redirect", `${r}: ${p} still refused (EMI: Dev only)`)
+    const sidebar = r === "ADBLUE" ? ["/adblue", "/diesel", "/maintenance"] : ["/adblue", "/diesel"]
+    assert.deepEqual(navFor(r).map((i) => i.href), sidebar, `${r}: the sidebar — ${sidebar.join(", ")}`)
+  }
 
   /* ---------------------------------------------------------------- data: lists, a vehicle with a customer, one without */
   setRole("OWNER")
@@ -100,7 +109,7 @@ async function main() {
     }
   }
   const made: Record<string, string> = {}
-  for (const r of ["DEV", "OWNER", "EMPLOYEE", "EMP1"] as const) {
+  for (const r of ["DEV", "OWNER", "EMPLOYEE", "EMP1", "ADBLUE"] as const) {
     setRole(r)
     const x = await api.maintenance.create({ ...base, invoiceNo: `BY-${r}` })
     made[r] = x.id
@@ -112,13 +121,27 @@ async function main() {
     await assert.rejects(api.maintenance.remove(made.DEV, "Not allowed"), /permission|can't|not allowed/i, `${r}: deletes no bill`)
     await assert.rejects(api.maintenance.removeAttachment(made.DEV, "mna_x", "Not allowed"), /permission|can't|not allowed/i, `${r}: removes no file`)
   }
+  // The AdBlue profiles: Adblue edits any bill (shown above) but never changes the supplier / item lists; Tata Adblue
+  // is refused every Maintenance call (no permission).
   for (const r of ["TATA_ADBLUE", "ADBLUE"] as const) {
     setRole(r)
-    await assert.rejects(api.maintenance.update(made.DEV, base, "x"), /permission|can't|not allowed/i, `${r}: edits no bill`)
-    await assert.rejects(api.maintenance.addAttachment(made.DEV, { fileName: "a.pdf", mimeType: "application/pdf", sizeBytes: 10 }), /can't add bill files/, `${r}: adds no file`)
+    for (const [what, call] of [
+      ["adds a supplier", () => api.maintenanceMasters.create({ kind: "SUPPLIER", name: `New ${r}` })],
+      ["renames an item", () => api.maintenanceMasters.update(oil.id, { name: `Renamed ${r}` })],
+      ["archives an item", () => api.maintenanceMasters.archive(oil.id)],
+      ["restores an item", () => api.maintenanceMasters.restore(oil.id)],
+    ] as const)
+      await assert.rejects(call(), r === "ADBLUE" ? /can't change the Maintenance supplier \/ item lists/ : /can't/, `${r}: ${what} — refused`)
   }
+  setRole("TATA_ADBLUE")
+  await assert.rejects(api.maintenance.update(made.DEV, { ...base, invoiceNo: "BY-DEV", items: [] }, "x"), /can't/, "Tata Adblue: edits no bill")
+  await assert.rejects(api.maintenance.addAttachment(made.DEV, { fileName: "a.pdf", mimeType: "application/pdf", sizeBytes: 10 }), /can't/, "…adds no file")
+  await assert.rejects(api.maintenance.confirmAttachment(made.DEV, "mna_x"), /can't/, "…confirms no file")
+  setRole("ADBLUE")
+  await assert.rejects(api.maintenance.addAttachment(made.ADBLUE, { fileName: "a.pdf", mimeType: "application/pdf", sizeBytes: 10 }), /shared database's file storage/, "Adblue may add files — on the shared database (Storage)")
   setRole("OWNER")
-  assert.equal(readCollection("maintenance_invoices").filter((x) => Object.values(made).includes(x.id)).length, 4, "refused calls changed nothing")
+  assert.equal(readCollection("maintenance_invoices").filter((x) => Object.values(made).includes(x.id)).length, 5, "refused calls changed nothing")
+  assert.deepEqual(readCollection("maintenance_masters").map((x) => x.name).sort(), ["Brake pads", "Engine oil change", "Sri Murugan Auto Works"], "the lists unchanged by the AdBlue profiles")
 
   /* ---------------------------------------------------------------- 3. bills: totals, company, validation */
   const x = (await api.maintenance.list()).find((i) => i.id === made.OWNER)!

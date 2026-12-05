@@ -13,7 +13,8 @@ import { StatusBadge } from "@/components/shared/status-badge"
 import { masterKey } from "@/domain/tyre"
 import type { MaintenanceMaster, MaintenanceMasterKind } from "@/domain/maintenance"
 import { useArchiveMaintenanceMaster, useSaveMaintenanceMaster } from "@/lib/api/hooks"
-import { useCan } from "@/lib/app-state"
+import { useCan, useRole } from "@/lib/app-state"
+import { canManageMaintenanceLists } from "@/lib/permissions"
 import { useMaintenanceData } from "./maintenance-data"
 
 const LABEL: Record<MaintenanceMasterKind, { one: string; many: string }> = {
@@ -32,8 +33,11 @@ export function MaintenanceListsDialog({ onClose }: { onClose: () => void }) {
   const save = useSaveMaintenanceMaster()
   const archive = useArchiveMaintenanceMaster()
   const can = useCan()
-  const mayAdd = can("maintenance", "create")
-  const mayEdit = can("maintenance", "edit") // rename, archive, restore
+  const [role] = useRole()
+  // Never the AdBlue profiles (owner, 6 Dec 2026): they pick existing entries; the API and RLS refuse their list changes.
+  const lists = canManageMaintenanceLists(role)
+  const mayAdd = lists && can("maintenance", "create")
+  const mayEdit = lists && can("maintenance", "edit") // rename, archive, restore
   const [kind, setKind] = useState<MaintenanceMasterKind>("SUPPLIER")
   const [adding, setAdding] = useState("")
   const [search, setSearch] = useState("")
