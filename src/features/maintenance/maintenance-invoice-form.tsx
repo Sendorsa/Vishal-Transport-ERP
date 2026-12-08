@@ -36,7 +36,7 @@ import {
 import { isSharedBackend } from "@/lib/api/client"
 import { useAddMaintenanceFiles, useSaveMaintenanceInvoice, useSaveMaintenanceMaster } from "@/lib/api/hooks"
 import { useRole } from "@/lib/app-state"
-import { canManageMaintenanceLists } from "@/lib/permissions"
+import { canAddMaintenanceListEntries } from "@/lib/permissions"
 import { formatDate, formatINR, formatNumber, todayISO } from "@/lib/format"
 import { cn } from "@/lib/utils"
 import { useMaintenanceData } from "./maintenance-data"
@@ -78,8 +78,8 @@ function Form({ invoice, onClose }: { invoice?: MaintenanceView; onClose: () => 
   const addFiles = useAddMaintenanceFiles()
   const today = todayISO()
   const [role] = useRole()
-  // The AdBlue profiles pick existing suppliers / items only (owner, 6 Dec 2026): no "Add new" here (the API refuses it too).
-  const lists = canManageMaintenanceLists(role)
+  // "Add new" supplier / item: every role that adds bills — Adblue too (owner, 8 Dec 2026).
+  const lists = canAddMaintenanceListEntries(role)
 
   const [f, setF] = useState(() => ({
     invoiceNo: invoice?.invoiceNo ?? "",

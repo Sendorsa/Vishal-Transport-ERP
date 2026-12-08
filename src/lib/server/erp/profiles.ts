@@ -65,8 +65,8 @@ const METHODS: Record<string, Shape> = {
 
 /**
  * Adblue only — never Tata Adblue (owner, 7 Dec 2026): Vehicle Service → Maintenance (owner, 6 Dec 2026). Every bill;
- * add, edit and add bill files. The supplier / item lists are read only: picked, never added or changed
- * (canManageMaintenanceLists). No delete.
+ * add, edit and add bill files. The supplier / item lists: read and added to (owner, 8 Dec 2026), never renamed,
+ * archived or restored (canManageMaintenanceLists). No delete.
  */
 const ADBLUE_METHODS: Record<string, Shape> = {
   ...METHODS,
@@ -76,6 +76,7 @@ const ADBLUE_METHODS: Record<string, Shape> = {
   "maintenance.addAttachment": "as-is",
   "maintenance.confirmAttachment": "as-is",
   "maintenanceMasters.list": "as-is",
+  "maintenanceMasters.create": "as-is", // a new supplier / item (owner, 8 Dec 2026) — never update / archive / restore
 }
 
 /** The methods both AdBlue profiles may call (pinned in check:erp-db). Adblue also has Maintenance: profileMethods. */

@@ -17,7 +17,7 @@ import { invoiceActions, monthInvoices, NO_FILTERS, OFFICE_LABEL, sumTotals, typ
 import { canEditMonth } from "@/domain/month-lock"
 import { cleanupMaintenanceFiles } from "@/lib/api/hooks"
 import { useCan, useCurrentMonth, useRole } from "@/lib/app-state"
-import { canManageMaintenanceLists } from "@/lib/permissions"
+import { canAddMaintenanceListEntries, canManageMaintenanceLists } from "@/lib/permissions"
 import { formatDate, formatINR, formatNumber, todayISO } from "@/lib/format"
 import { cn } from "@/lib/utils"
 import { maintenanceFilterOptions, useMaintenanceData } from "./maintenance-data"
@@ -113,7 +113,7 @@ export function MaintenanceRegister() {
                 <CalendarDays /> Monthly Sheet
               </Link>
             </Button>
-            {canManageMaintenanceLists(role) && (
+            {(canAddMaintenanceListEntries(role) || canManageMaintenanceLists(role)) && (
               <Button variant="outline" onClick={() => setLists(true)}>
                 <Settings2 /> Lists
               </Button>

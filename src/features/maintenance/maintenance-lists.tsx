@@ -14,7 +14,7 @@ import { masterKey } from "@/domain/tyre"
 import type { MaintenanceMaster, MaintenanceMasterKind } from "@/domain/maintenance"
 import { useArchiveMaintenanceMaster, useSaveMaintenanceMaster } from "@/lib/api/hooks"
 import { useCan, useRole } from "@/lib/app-state"
-import { canManageMaintenanceLists } from "@/lib/permissions"
+import { canAddMaintenanceListEntries, canManageMaintenanceLists } from "@/lib/permissions"
 import { useMaintenanceData } from "./maintenance-data"
 
 const LABEL: Record<MaintenanceMasterKind, { one: string; many: string }> = {
@@ -25,8 +25,8 @@ const LABEL: Record<MaintenanceMasterKind, { one: string; many: string }> = {
 /**
  * Maintenance → Lists (the Tyre Lists dialog's pattern): Suppliers / Workshops and Maintenance Items — add, search,
  * rename, archive / restore, show archived. Names are unique (spaces and capitals ignored). A rename or archive never
- * changes a bill: each bill keeps the name it was saved with. Add: `create`; rename, archive, restore: `edit` (Dev, Owner,
- * Employee, EMP 1). Entries are never deleted (bills point at them).
+ * changes a bill: each bill keeps the name it was saved with. Add: `create` (Adblue too, owner 8 Dec 2026); rename,
+ * archive, restore: `edit` (Dev, Owner, Employee, EMP 1). Entries are never deleted (bills point at them).
  */
 export function MaintenanceListsDialog({ onClose }: { onClose: () => void }) {
   const d = useMaintenanceData()
@@ -34,10 +34,9 @@ export function MaintenanceListsDialog({ onClose }: { onClose: () => void }) {
   const archive = useArchiveMaintenanceMaster()
   const can = useCan()
   const [role] = useRole()
-  // Never the AdBlue profiles (owner, 6 Dec 2026): they pick existing entries; the API and RLS refuse their list changes.
-  const lists = canManageMaintenanceLists(role)
-  const mayAdd = lists && can("maintenance", "create")
-  const mayEdit = lists && can("maintenance", "edit") // rename, archive, restore
+  // Adblue adds entries (owner, 8 Dec 2026) but never renames, archives or restores one (the API and RLS refuse it).
+  const mayAdd = canAddMaintenanceListEntries(role)
+  const mayEdit = canManageMaintenanceLists(role) && can("maintenance", "edit") // rename, archive, restore
   const [kind, setKind] = useState<MaintenanceMasterKind>("SUPPLIER")
   const [adding, setAdding] = useState("")
   const [search, setSearch] = useState("")

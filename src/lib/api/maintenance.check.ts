@@ -55,7 +55,7 @@ async function main() {
   const { calculateTax } = await import("@/domain/pricing")
   const { round2, todayISO } = await import("@/lib/format")
   const M = await import("@/domain/maintenance")
-  const { readCollection } = await import("@/lib/storage/local-store")
+  const { readCollection, readAuditEvents } = await import("@/lib/storage/local-store")
   type Input = import("@/domain/maintenance").MaintenanceInvoiceInput
   assert.equal(todayISO(), "2026-11-10")
   loadCheckDemoData()
@@ -121,17 +121,30 @@ async function main() {
     await assert.rejects(api.maintenance.remove(made.DEV, "Not allowed"), /permission|can't|not allowed/i, `${r}: deletes no bill`)
     await assert.rejects(api.maintenance.removeAttachment(made.DEV, "mna_x", "Not allowed"), /permission|can't|not allowed/i, `${r}: removes no file`)
   }
-  // The AdBlue profiles: Adblue edits any bill (shown above) but never changes the supplier / item lists; Tata Adblue
-  // is refused every Maintenance call (no permission).
+  // The AdBlue profiles: Adblue edits any bill (shown above) and adds suppliers / items (owner, 8 Dec 2026), but never
+  // renames, archives or restores one; Tata Adblue is refused every Maintenance call (no permission).
+  setRole("TATA_ADBLUE")
+  await assert.rejects(api.maintenanceMasters.create({ kind: "SUPPLIER", name: "New TATA_ADBLUE" }), /can't/, "TATA_ADBLUE: adds a supplier — refused")
+  await assert.rejects(api.maintenanceMasters.list(), /can't open Maintenance/, "TATA_ADBLUE: reads no list")
+  setRole("ADBLUE")
+  const adbSup = await api.maintenanceMasters.create({ kind: "SUPPLIER", name: "Adblue Garage" })
+  const adbItem = await api.maintenanceMasters.create({ kind: "ITEM", name: "Clutch plate" })
+  await assert.rejects(api.maintenanceMasters.create({ kind: "ITEM", name: " clutch  PLATE" }), /already exists/, "ADBLUE: names still unique")
+  assert.ok((await api.maintenanceMasters.list()).some((m) => m.id === adbSup.id && m.status === "ACTIVE"), "ADBLUE: its new supplier is in the list")
+  const adbBill = await api.maintenance.create({ ...base, invoiceNo: "ADB-NEW", supplierId: adbSup.id, items: [{ itemId: adbItem.id, price: 900 }] })
+  assert.deepEqual([adbBill.supplierName, adbBill.items.map((i) => i.itemName)], ["Adblue Garage", ["Clutch plate"]], "ADBLUE: uses its new supplier and item on a bill")
+  const adbEdit = await api.maintenance.update(adbBill.id, { ...base, invoiceNo: "ADB-NEW", supplierId: sup.id, items: [...adbBill.items.map((i) => ({ id: i.id, itemId: i.itemId, price: i.price })), { itemId: oil.id, price: 100 }] }, "Added the oil change")
+  assert.equal(adbEdit.items.length, 2, "ADBLUE: picks existing entries when editing a bill")
+  assert.ok(readAuditEvents().some((e) => e.action === "CREATED" && e.recordId === adbSup.id && e.actor.role === "ADBLUE"), "ADBLUE: the new supplier is audited as Adblue")
   for (const r of ["TATA_ADBLUE", "ADBLUE"] as const) {
     setRole(r)
     for (const [what, call] of [
-      ["adds a supplier", () => api.maintenanceMasters.create({ kind: "SUPPLIER", name: `New ${r}` })],
       ["renames an item", () => api.maintenanceMasters.update(oil.id, { name: `Renamed ${r}` })],
+      ["renames its own supplier", () => api.maintenanceMasters.update(adbSup.id, { name: `Renamed ${r}` })],
       ["archives an item", () => api.maintenanceMasters.archive(oil.id)],
       ["restores an item", () => api.maintenanceMasters.restore(oil.id)],
     ] as const)
-      await assert.rejects(call(), r === "ADBLUE" ? /can't change the Maintenance supplier \/ item lists/ : /can't/, `${r}: ${what} — refused`)
+      await assert.rejects(call(), r === "ADBLUE" ? /can't rename, archive or restore Maintenance suppliers/ : /can't/, `${r}: ${what} — refused`)
   }
   setRole("TATA_ADBLUE")
   await assert.rejects(api.maintenance.update(made.DEV, { ...base, invoiceNo: "BY-DEV", items: [] }, "x"), /can't/, "Tata Adblue: edits no bill")
@@ -141,7 +154,8 @@ async function main() {
   await assert.rejects(api.maintenance.addAttachment(made.ADBLUE, { fileName: "a.pdf", mimeType: "application/pdf", sizeBytes: 10 }), /shared database's file storage/, "Adblue may add files — on the shared database (Storage)")
   setRole("OWNER")
   assert.equal(readCollection("maintenance_invoices").filter((x) => Object.values(made).includes(x.id)).length, 5, "refused calls changed nothing")
-  assert.deepEqual(readCollection("maintenance_masters").map((x) => x.name).sort(), ["Brake pads", "Engine oil change", "Sri Murugan Auto Works"], "the lists unchanged by the AdBlue profiles")
+  await api.maintenance.remove(adbBill.id, "Check bill") // (the Owner removes Adblue's check bill: the tests below count bills)
+  assert.deepEqual(readCollection("maintenance_masters").map((x) => `${x.name} ${x.status}`).sort(), ["Adblue Garage ACTIVE", "Brake pads ACTIVE", "Clutch plate ACTIVE", "Engine oil change ACTIVE", "Sri Murugan Auto Works ACTIVE"], "the lists: only Adblue's two additions — nothing renamed, archived or restored by the AdBlue profiles")
 
   /* ---------------------------------------------------------------- 3. bills: totals, company, validation */
   const x = (await api.maintenance.list()).find((i) => i.id === made.OWNER)!

@@ -10,7 +10,7 @@ import type { Role } from "@/lib/types"
 
 async function main() {
   const { api } = await import("./index")
-  const { can, RESOURCES, canManageMaintenanceLists, DEV_ONLY, UNRELEASED, ROLES, roleLabel, hasOwnerAuthority, canBypassMonthLock, canSetMonthLock, canChangeAdBluePurchases, isAdBlueProfile, canDelete, canLockExpenseMonths, expenseSectionAllowed, hasHiddenExpenseSections, canAddBrokers } = await import("@/lib/permissions")
+  const { can, RESOURCES, canManageMaintenanceLists, canAddMaintenanceListEntries, DEV_ONLY, UNRELEASED, ROLES, roleLabel, hasOwnerAuthority, canBypassMonthLock, canSetMonthLock, canChangeAdBluePurchases, isAdBlueProfile, canDelete, canLockExpenseMonths, expenseSectionAllowed, hasHiddenExpenseSections, canAddBrokers } = await import("@/lib/permissions")
   const { currentRole } = await import("@/lib/app-state")
   const { canEditMonth } = await import("@/domain/month-lock")
   const { actorLabel } = await import("@/domain/audit")
@@ -62,18 +62,20 @@ async function main() {
   assert.deepEqual(ROLES.map((x) => x.value).filter(canAddBrokers), ["OWNER", "DEV"], "the broker list: the Owner and Dev (never EMP1, although it adds entries)")
   assert.deepEqual([roleLabel("TATA_ADBLUE"), roleLabel("ADBLUE")], ["Tata Adblue", "Adblue"])
   // The AdBlue profiles (owner, 11 Nov 2026): Diesel read-only and AdBlue — and, for Adblue only, Maintenance view / add /
-  // edit (owner, 6 / 7 Dec 2026; never delete, never the lists; Tata Adblue none) — nothing else, no Owner-level control. Never EMI.
+  // edit (owner, 6 / 7 Dec 2026; never delete; adds suppliers / items but never renames, archives or restores one — owner,
+  // 8 Dec 2026; Tata Adblue none) — nothing else, no Owner-level control. Never EMI.
   for (const role of ["TATA_ADBLUE", "ADBLUE"] as const) {
     assert.ok(isAdBlueProfile(role))
     for (const r of RESOURCES)
       for (const a of actions)
         assert.equal(can(role, r, a), (r === "adblue" && a !== "delete") || (r === "diesel" && a === "view") || (role === "ADBLUE" && r === "maintenance" && (a === "view" || a === "create" || a === "edit")), `${role} ${r}:${a}`)
-    assert.equal(canManageMaintenanceLists(role), false, `${role}: never the Maintenance lists`)
+    assert.equal(canManageMaintenanceLists(role), false, `${role}: never renames, archives or restores a Maintenance list entry`)
+    assert.equal(canAddMaintenanceListEntries(role), role === "ADBLUE", `${role}: ${role === "ADBLUE" ? "adds" : "never adds"} Maintenance suppliers / items`)
     assert.ok(!hasOwnerAuthority(role) && !canSetMonthLock(role) && !canBypassMonthLock(role), `${role}: no Owner-level control`)
     assert.ok(!canChangeAdBluePurchases(role, "edit") && !canChangeAdBluePurchases(role, "delete"), `${role}: adds bulk purchases, never changes them`)
     assert.equal(canEditMonth(role, "2020-01", todayISO(), []), false, `${role} follows the month lock`)
   }
-  for (const role of ["OWNER", "DEV", "EMPLOYEE", "EMP1"] as const) assert.equal(canManageMaintenanceLists(role), true, `${role}: keeps the Maintenance lists`)
+  for (const role of ["OWNER", "DEV", "EMPLOYEE", "EMP1"] as const) assert.ok(canManageMaintenanceLists(role) && canAddMaintenanceListEntries(role), `${role}: keeps the Maintenance lists`)
   for (const role of ["OWNER", "DEV", "EMPLOYEE"] as const) {
     assert.ok(!isAdBlueProfile(role))
     assert.ok(canChangeAdBluePurchases(role, "edit"), `${role} still edits AdBlue purchases`)
@@ -478,10 +480,11 @@ async function main() {
   {
     const { isReadMethod } = await import("./reads")
     // adblue.remove: Owner and Dev only (16 Nov 2026). Adblue's Maintenance bills (owner, 6 Dec 2026): add / edit / add
-    // files — tested in check:maintenance; maintenance.remove / removeAttachment and every maintenanceMasters write stay
-    // refused here. Tata Adblue: every Maintenance write refused (owner, 7 Dec 2026).
+    // files — tested in check:maintenance; and adds suppliers / items (owner, 8 Dec 2026). maintenance.remove /
+    // removeAttachment and every other maintenanceMasters write stay refused here. Tata Adblue: every Maintenance write
+    // refused (owner, 7 Dec 2026).
     const common = ["adblue.create", "adblue.update", "adbluePurchases.create"]
-    const allowedFor = (role: "ADBLUE" | "TATA_ADBLUE") => role === "ADBLUE" ? [...common, "maintenance.create", "maintenance.update", "maintenance.addAttachment", "maintenance.confirmAttachment"] : common
+    const allowedFor = (role: "ADBLUE" | "TATA_ADBLUE") => role === "ADBLUE" ? [...common, "maintenance.create", "maintenance.update", "maintenance.addAttachment", "maintenance.confirmAttachment", "maintenanceMasters.create"] : common
     // Writes whose permission depends on the input: the inputs the UI's combined flows use.
     const args: Record<string, unknown[]> = {
       "settings.update": [{ vehicleTypes: [] }],

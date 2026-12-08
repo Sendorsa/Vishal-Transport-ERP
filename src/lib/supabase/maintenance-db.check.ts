@@ -36,6 +36,7 @@ const M1 = "20261202000100_maintenance_schema.sql"
 const M2 = "20261202000200_maintenance_storage.sql"
 const M3 = "20261205000100_maintenance_discount.sql" // invoice discount, after GST (owner, 5 Dec 2026)
 const M4 = "20261206000000_maintenance_adblue_profiles.sql" // Tata Adblue and Adblue in Maintenance (owner, 6 Dec 2026)
+const M5 = "20261208000000_maintenance_adblue_list_add.sql" // Adblue adds suppliers / items (owner, 8 Dec 2026)
 const read = (base: URL, f: string) => readFileSync(new URL(f, base), "utf8")
 
 const KEYS = ["DEV", "OWNER", "EMP", "EMP1", "TATA", "ADBLUE"] as const
@@ -206,6 +207,14 @@ async function main() {
   await db.exec(read(MIG, M4))
   assert.deepEqual(stops(await runScript(RO, "40-maintenance-adblue-post-apply.sql")), [], "40 post-apply (M4): every CHECK OK")
   assert.deepEqual(stops(await runScript(RO, "36-maintenance-post-apply.sql")).map((x) => x.split(" ")[0]), ["3", "7", "18"], "36 after M4: only its permission-row, rule-count and AdBlue checks show M4's additions")
+  // Adblue adds list entries (M5, owner 8 Dec 2026): after M4; a second run stops; 42 OK, 40 still OK, 36 unchanged.
+  await db.exec(read(MIG, M5))
+  await assert.rejects(db.exec(read(MIG, M5)), /already applied/, `${M5}: a second run stops`)
+  await db.exec("rollback")
+  assert.deepEqual(stops(await runScript(RO, "42-maintenance-adblue-list-add-post-apply.sql")), [], "42 post-apply (M5): every CHECK OK")
+  assert.deepEqual(stops(await runScript(RO, "43-maintenance-adblue-list-add-verify.sql")), [], "43 verification (M5): every CHECK OK — access per role, no row written by M5")
+  assert.deepEqual(stops(await runScript(RO, "40-maintenance-adblue-post-apply.sql")), [], "40 still OK after M5")
+  assert.deepEqual(stops(await runScript(RO, "36-maintenance-post-apply.sql")).map((x) => x.split(" ")[0]), ["3", "7", "18"], "36 after M5: the same three as after M4")
 
   /* ---------------------------------------------------------------- accounts, customers, vehicles, assignments */
   await db.exec(`
@@ -261,13 +270,21 @@ async function main() {
     { r: "ADBLUE", p: "maintenance:create" }, { r: "ADBLUE", p: "maintenance:edit" }, { r: "ADBLUE", p: "maintenance:view" },
     { r: "EMP1", p: "maintenance:*" }, { r: "EMPLOYEE", p: "maintenance:*" }, { r: "OWNER", p: "maintenance:*" },
   ].sort((a, b) => a.r.localeCompare(b.r) || a.p.localeCompare(b.p)), "the Maintenance permission rows (Dev holds *): M1's three, M4's three (Adblue — never Tata Adblue)")
-  // Every Maintenance role reads the lists (Adblue too, M4); Tata Adblue reads nothing. Neither AdBlue profile adds to
-  // or changes the lists or reads the history.
+  // Every Maintenance role reads the lists (Adblue too, M4); Tata Adblue reads nothing. Adblue adds entries (M5, owner
+  // 8 Dec 2026); Tata Adblue adds none; neither renames / archives / restores one or reads the history.
   await sqlAs("DEV", `insert into ops.maintenance_masters (id, kind, name) values ('sup_dev', 'SUPPLIER', 'Dev Workshop'); ${ev("CREATED", "Maintenance supplier", "sup_dev")}`)
   for (const k of KEYS) assert.equal((await sqlAs<{ n: number }>(k, `select count(*)::int n from ops.maintenance_masters`))[0].n, k === "TATA" ? 0 : 1, `${k}: ${k === "TATA" ? "reads no Maintenance row" : "reads the lists"}`)
   for (const k of ["TATA", "ADBLUE"] as const) {
-    await assert.rejects(sqlAs(k, `insert into ops.maintenance_masters (id, kind, name) values ('sup_${k}', 'SUPPLIER', 'Nope ${k}'); ${ev("CREATED", "Maintenance supplier", `sup_${k}`)}`), /row-level security|row level security/, `${k}: adds no list entry`)
-    assert.deepEqual(await sqlAs(k, `update ops.maintenance_masters set name = 'Renamed' where id = 'sup_dev' returning id`), [], `${k}: changes no list entry`)
+    const add = `insert into ops.maintenance_masters (id, kind, name) values ('sup_${k}', 'SUPPLIER', 'New ${k}'); ${ev("CREATED", "Maintenance supplier", `sup_${k}`)}`
+    if (k === "TATA") await assert.rejects(sqlAs(k, add), /row-level security|row level security/, `${k}: adds no list entry`)
+    else {
+      await sqlAs(k, add) // M5
+      await assert.rejects(sqlAs(k, `insert into ops.maintenance_masters (id, kind, name) values ('sup_noev', 'SUPPLIER', 'No event')`), /audit/i, `${k}: a list entry needs its audit event`)
+    }
+    for (const id of ["sup_dev", "sup_ADBLUE"]) {
+      assert.deepEqual(await sqlAs(k, `update ops.maintenance_masters set name = 'Renamed' where id = '${id}' returning id`), [], `${k}: renames no list entry (${id})`)
+      assert.deepEqual(await sqlAs(k, `update ops.maintenance_masters set status = 'ARCHIVED' where id = '${id}' returning id`), [], `${k}: archives no list entry (${id})`)
+    }
     assert.equal((await sqlAs(k, `select count(*)::int n from audit.events where module = 'Maintenance'`))[0].n, 0, `${k}: no Maintenance history (no audit permission)`)
     assert.equal((await sqlAs(k, `select m from private.changed_modules(now() - interval '1 hour') m`)).some((x) => x.m === "Maintenance"), k === "ADBLUE", `${k}: polling ${k === "ADBLUE" ? "names Maintenance (its screens refresh)" : "never names Maintenance"}`)
     if (k === "ADBLUE") await sqlAs(k, `select private.maintenance_expire_pending()`) // upload expiry: any Maintenance role
@@ -278,7 +295,7 @@ async function main() {
   }
   for (const k of ["EMP", "EMP1", "TATA", "ADBLUE"] as const) await assert.rejects(sqlAs(k, `select * from private.maintenance_purge_claim(1)`), /can't remove maintenance files/, `${k}: no file cleanup (delete)`)
   for (const k of ["DEV", "OWNER", "EMP", "EMP1"] as const) {
-    assert.equal((await sqlAs(k, `select count(*)::int n from audit.events where module = 'Maintenance'`))[0].n, 1, `${k} sees the history`)
+    assert.equal((await sqlAs(k, `select count(*)::int n from audit.events where module = 'Maintenance'`))[0].n, 2, `${k} sees the history (Dev's entry and Adblue's)`)
     assert.ok((await sqlAs(k, `select m from private.changed_modules(now() - interval '1 hour') m`)).some((x) => x.m === "Maintenance"), `…and polling names Maintenance to ${k}`)
   }
 
@@ -292,9 +309,8 @@ async function main() {
   await sqlAs("EMP1", `update ops.maintenance_masters set status = 'ARCHIVED' where id = 'sup_old'; ${ev("ARCHIVED", "Maintenance supplier", "sup_old")}`)
   await assert.rejects(sqlAs("OWNER", `insert into ops.maintenance_masters (id, kind, name) values ('sup_dup', 'SUPPLIER', '  balaji   ELECTRICALS '); ${ev("CREATED", "Maintenance supplier", "sup_dup")}`), /maintenance_masters_name_key/, "list names unique, spaces / case ignored")
   for (const k of ["OWNER", "EMP"] as const) await assert.rejects(sqlAs(k, `delete from ops.maintenance_masters where id = 'sup_2'`), /permission denied/, `${k}: list entries are never deleted`)
-  for (const k of ["TATA", "ADBLUE"] as const) {
-    await assert.rejects(sqlAs(k, `insert into ops.maintenance_masters (id, kind, name) values ('sup_x', 'SUPPLIER', 'X'); ${ev("CREATED", "Maintenance supplier", "sup_x")}`), /row-level security|row level security/, `${k}: adds nothing`)
-  }
+  await assert.rejects(sqlAs("TATA", `insert into ops.maintenance_masters (id, kind, name) values ('sup_x', 'SUPPLIER', 'X'); ${ev("CREATED", "Maintenance supplier", "sup_x")}`), /row-level security|row level security/, "TATA: adds nothing")
+  await assert.rejects(sqlAs("ADBLUE", `insert into ops.maintenance_masters (id, kind, name) values ('sup_x', 'SUPPLIER', ' balaji ELECTRICALS'); ${ev("CREATED", "Maintenance supplier", "sup_x")}`), /maintenance_masters_name_key/, "ADBLUE: adds entries (M5), names still unique")
 
   const I1: Item = { id: "li_1", itemId: "itm_1", name: "Battery replacement", price: 8500 }
   const I2: Item = { id: "li_2", itemId: "itm_2", name: "Engine oil change", price: 1499.99 }
@@ -597,6 +613,17 @@ async function main() {
     await cdb.exec(read(MIG, M4))
     await assert.rejects(cdb.exec(read(MIG, M4)), /already applied/, `${M4}: a second run stops`)
     await cdb.exec("rollback")
+    // Adblue adds list entries (M5): its rollback 17 restores the exact state after M4.
+    const beforeListAdd = await dbState(cdb)
+    await assert.rejects(cdb.exec(read(SCRIPTS, "17-rollback-maintenance-adblue-list-add.sql")), /not applied/, "17 before M5: stops")
+    await cdb.exec("rollback")
+    await cdb.exec(read(MIG, M5))
+    await cdb.exec(read(SCRIPTS, "17-rollback-maintenance-adblue-list-add.sql"))
+    assert.equal(await dbState(cdb), beforeListAdd, "17: list rules exactly as after M4")
+    await cdb.exec(read(MIG, M5))
+    await assert.rejects(cdb.exec(read(SCRIPTS, "16-rollback-maintenance-adblue-profiles.sql")), /policy .* does not exist/, "16 refuses while M5 is applied (run 17 first)")
+    await cdb.exec("rollback")
+    await cdb.exec(read(SCRIPTS, "17-rollback-maintenance-adblue-list-add.sql"))
     await cdb.exec(read(SCRIPTS, "16-rollback-maintenance-adblue-profiles.sql"))
     assert.equal(await dbState(cdb), beforeAdblue, "16: permission rows, policies and functions exactly as before M4")
     await cdb.exec(read(SCRIPTS, "15-rollback-maintenance-discount.sql"))

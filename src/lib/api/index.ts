@@ -992,9 +992,9 @@ function checkMaintenanceMaster(kind: MaintenanceMasterKind, name: string, id?: 
   return clean
 }
 
-/** The supplier / item lists: never the AdBlue profiles (owner, 6 Dec 2026) — they pick existing entries only. */
+/** Renaming, archiving or restoring a supplier / item: never the AdBlue profiles (owner, 6 Dec 2026; Adblue adds, 8 Dec 2026). */
 function assertMaintenanceLists() {
-  if (!canManageMaintenanceLists(currentRole())) throw new PermissionError("Your role can't change the Maintenance supplier / item lists — pick an existing entry.")
+  if (!canManageMaintenanceLists(currentRole())) throw new PermissionError("Your role can't rename, archive or restore Maintenance suppliers / items.")
 }
 
 
@@ -3909,8 +3909,7 @@ export const api = {
     },
     create: (input: { kind: MaintenanceMasterKind; name: string }) =>
       tx(async () => {
-        assertCan("maintenance", "create")
-        assertMaintenanceLists()
+        assertCan("maintenance", "create") // canAddMaintenanceListEntries: Adblue too (owner, 8 Dec 2026)
         const name = checkMaintenanceMaster(input.kind, input.name)
         const after = await maintenanceMasters.create({ kind: input.kind, name, status: "ACTIVE" })
         audit({ action: "CREATED", ...meta.maintenanceMaster(after), after })

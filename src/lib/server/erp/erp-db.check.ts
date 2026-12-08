@@ -522,7 +522,7 @@ async function main() {
     // The method list: exactly these, every other api method refused for both profiles (and nothing changes for the others).
     const writesOf = (role: "TATA_ADBLUE" | "ADBLUE") => profileMethods(role).filter((m) => !isReadMethod(m.split(".")[0], m.split(".")[1])).sort()
     assert.deepEqual(writesOf("TATA_ADBLUE"), ["adblue.create", "adblue.update", "adbluePurchases.create"], "Tata Adblue: the only writes: AdBlue entries (add / edit — no delete, 16 Nov 2026) and bulk purchases — never Maintenance (owner, 7 Dec 2026)")
-    assert.deepEqual(writesOf("ADBLUE"), ["adblue.create", "adblue.update", "adbluePurchases.create", "maintenance.addAttachment", "maintenance.confirmAttachment", "maintenance.create", "maintenance.update"], "Adblue: those, and Maintenance bills (add / edit / add files — owner, 6 Dec 2026)")
+    assert.deepEqual(writesOf("ADBLUE"), ["adblue.create", "adblue.update", "adbluePurchases.create", "maintenance.addAttachment", "maintenance.confirmAttachment", "maintenance.create", "maintenance.update", "maintenanceMasters.create"], "Adblue: those, Maintenance bills (add / edit / add files — owner, 6 Dec 2026) and new suppliers / items (owner, 8 Dec 2026)")
     assert.deepEqual(PROFILE_METHODS, profileMethods("TATA_ADBLUE"), "PROFILE_METHODS = what both may call (Tata Adblue's list)")
     assert.ok(profileMethods("TATA_ADBLUE").every((m) => !m.startsWith("maintenance")), "Tata Adblue: no Maintenance method at all")
     assert.ok(["adblue.list", "adblueStock.list", "adblueVehicles.list", "adblueTotals.get", "adbluePurchases.list", "adblueVendors.list"].every((m) => PROFILE_METHODS.includes(m)), "both profiles: every AdBlue read (owner, 12 Nov 2026)")
@@ -1381,7 +1381,8 @@ async function main() {
     // The real API → engine → tables.ts → RLS, triggers and the Storage rules: the Employee saves and edits a bill (a line
     // removed inside its audited edit) and attaches a file (record → upload as the user → confirm); the Employee can't
     // delete; the Owner deletes — items and file records go, the file is queued with the reason and removed through the
-    // Storage API. Adblue (owner, 6 Dec 2026): view, add and edit bills and add files — never delete, never the lists. Tata
+    // Storage API. Adblue (owner, 6 Dec 2026): view, add and edit bills and add files — never delete; adds list entries
+    // (owner, 8 Dec 2026, migration 20261208000000) but never renames, archives or restores one. Tata
     // Adblue: nothing (owner, 7 Dec 2026 — method list, API, RLS and Storage). Bills have no archive status.
     {
       type MI = import("@/lib/types").MaintenanceInvoice
@@ -1403,7 +1404,7 @@ async function main() {
       }
       const n = async (text: string) => Number(Object.values((await db.query(text)).rows[0] as Record<string, unknown>)[0])
       for (const id of [TATA, ADB])
-        for (const m of ["maintenance.remove", "maintenance.removeAttachment", "maintenanceMasters.create", "maintenanceMasters.update", "maintenanceMasters.archive", "maintenanceMasters.restore"])
+        for (const m of ["maintenance.remove", "maintenance.removeAttachment", "maintenanceMasters.update", "maintenanceMasters.archive", "maintenanceMasters.restore", ...(id === TATA ? ["maintenanceMasters.create"] : [])])
           await assert.rejects(call(id, m, {}), /refused by the method list/, `${id.role}: ${m} refused by the method list (no delete, no list changes)`)
       const sup = await call<MM>(EMP, "maintenanceMasters.create", { kind: "SUPPLIER", name: "Hosur Auto Garage" })
       const oil = await call<MM>(EMP, "maintenanceMasters.create", { kind: "ITEM", name: "Engine oil change" })
@@ -1454,9 +1455,20 @@ async function main() {
       assert.equal((await call<MA>(ADB, "maintenance.confirmAttachment", adb.id, adbFile.id)).status, "STORED", "…and attaches a bill file")
       assert.deepEqual((await call<MI[]>(ADB, "maintenance.list")).filter((x) => [b.id, adb.id].includes(x.id)).length, 2, "Adblue sees every customer's bills")
       assert.equal(await n(`select count(*) from ops.maintenance_masters`), 3, "(the lists: as the Employee left them)")
-      await assert.rejects(sqlAs(ADB, `insert into ops.maintenance_masters (id, kind, name) values ('itm_adb', 'ITEM', 'Adblue item')`), /row-level security|row level security/, "RLS: Adblue adds no list entry")
-      await sqlAs(ADB, `update ops.maintenance_masters set name = 'Renamed' where id = '${oil.id}'`).catch(() => undefined)
-      assert.equal(await n(`select count(*) from ops.maintenance_masters where name = 'Renamed'`), 0, "RLS: …nor renames one")
+      // Adblue adds a supplier and an item (owner, 8 Dec 2026) — API → engine → RLS, audited as Adblue — and uses them.
+      const adbSup = await call<MM>(ADB, "maintenanceMasters.create", { kind: "SUPPLIER", name: "Adblue Garage" })
+      const adbItm = await call<MM>(ADB, "maintenanceMasters.create", { kind: "ITEM", name: "Clutch plate" })
+      assert.equal(await n(`select count(*) from audit.events where module = 'Maintenance' and action = 'CREATED' and record_id in ('${adbSup.id}', '${adbItm.id}') and actor_role = 'ADBLUE'`), 2, "Adblue adds list entries: stored, each with its CREATED event as Adblue")
+      assert.ok((await call<MM[]>(ADB, "maintenanceMasters.list")).some((m) => m.id === adbSup.id), "…and reads them back")
+      const adbNew = await call<MI>(ADB, "maintenance.create", { ...body, invoiceNo: "ADB-2", vehicleId: vB.id, supplierId: adbSup.id, items: [{ itemId: adbItm.id, price: 900 }] })
+      assert.deepEqual([adbNew.supplierName, adbNew.items.map((i) => i.itemName)], ["Adblue Garage", ["Clutch plate"]], "…and saves a bill with them")
+      await assert.rejects(call(TATA, "maintenanceMasters.create", { kind: "ITEM", name: "Tata item" }), /refused by the method list/, "Tata Adblue adds no list entry")
+      await assert.rejects(sqlAs(TATA, `insert into ops.maintenance_masters (id, kind, name) values ('itm_tata', 'ITEM', 'Tata item')`), /row-level security|row level security/, "RLS: Tata Adblue adds no list entry")
+      for (const [id, x] of [[ADB, oil.id], [ADB, adbSup.id]] as const) {
+        await sqlAs(id, `update ops.maintenance_masters set name = 'Renamed', status = 'ARCHIVED' where id = '${x}'`).catch(() => undefined)
+        await assert.rejects(call(id, "maintenanceMasters.update", x, { name: "Renamed" }), /refused by the method list/, "the method list: Adblue renames nothing")
+      }
+      assert.equal(await n(`select count(*) from ops.maintenance_masters where name = 'Renamed' or status = 'ARCHIVED'`), 0, "RLS: …nor renames or archives one (its own included)")
       await sqlAs(ADB, `delete from ops.maintenance_invoices where id = '${adb.id}'`).catch(() => undefined)
       assert.equal(await n(`select count(*) from ops.maintenance_invoices where id = '${adb.id}'`), 1, "RLS: Adblue deletes no bill")
       // Tata Adblue (granted Alpha — owner, 7 Dec 2026): no Maintenance at all, not even Alpha's bills — the method list,

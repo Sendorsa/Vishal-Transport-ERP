@@ -1,6 +1,6 @@
 "use client"
 
-import { useEffect, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { isServer, MutationCache, QueryCache, QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import { toast } from "sonner"
 import { ConflictError } from "@/lib/versions"
@@ -10,6 +10,7 @@ import { subscribeExternal } from "@/lib/storage/local-store"
 import { isSharedBackend } from "@/lib/api/client"
 import { keysForModules } from "@/lib/api/hooks"
 import { subscribePreview } from "@/lib/identity"
+import { usePreviewRole } from "@/lib/app-state"
 
 function makeQueryClient() {
   const client: QueryClient = new QueryClient({
@@ -58,11 +59,21 @@ function StorageSync({ client }: { client: QueryClient }) {
 }
 
 /**
- * UI Preview Mode: starting, switching or ending a preview drops every cached query and refetches the ones on screen,
- * so an AdBlue profile preview never shows DEV's data from the cache (and Return to Dev shows DEV's again).
+ * UI Preview Mode: starting, switching or ending a preview drops every cached query at once (so an AdBlue profile
+ * preview never shows DEV's data from the cache, and Return to Dev shows DEV's again), and refetches the ones on screen
+ * only after React has re-rendered for the new role (8 Dec 2026). Refetching straight away (resetQueries) re-ran DEV's
+ * queries still on screen — the sidebar's mileage-alert and EMI badges, a page the profile can't open — as that
+ * profile, so its off-list reads failed with "UI Preview Mode: Adblue can't load this" on pages Adblue may open.
  */
 function PreviewReset({ client }: { client: QueryClient }) {
-  useEffect(() => subscribePreview(() => void client.resetQueries()), [client])
+  const preview = usePreviewRole()
+  const shown = useRef(preview)
+  useEffect(() => subscribePreview(() => client.getQueryCache().findAll().forEach((q) => q.reset())), [client])
+  useEffect(() => {
+    if (shown.current === preview) return
+    shown.current = preview
+    void client.refetchQueries({ type: "active" })
+  }, [client, preview])
   return null
 }
 
@@ -114,8 +125,9 @@ export function Providers({ children }: { children: React.ReactNode }) {
     <QueryClientProvider client={client}>
       <TooltipProvider delayDuration={200}>
         {isSharedBackend ? <SharedSync client={client} /> : <StorageSync client={client} />}
-        <PreviewReset client={client} />
         {children}
+        {/* After the page: its effects run last, once every query on screen has the previewed role's options. */}
+        <PreviewReset client={client} />
         <Toaster position="bottom-right" richColors closeButton mobileOffset={{ bottom: "calc(8.5rem + env(safe-area-inset-bottom))" }} /> {/* phones: above the tab bar and a form's fixed Save bar */}
       </TooltipProvider>
     </QueryClientProvider>
